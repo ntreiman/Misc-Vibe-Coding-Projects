@@ -1,0 +1,231 @@
+"""Regression checks for Pulley3MGT.py that run WITHOUT Fusion.
+
+The script is executed against tools/fake_fusion.py, a numerical stand-in for
+the handful of Fusion features it uses. This proves the script's Python,
+expressions, feature order and dimension checks are self-consistent. It does
+NOT prove that Fusion accepts the calls or how long they take.
+
+    python3 tools/run_checks.py                 # all checks, 60 random pulleys
+    python3 tools/run_checks.py --sweep 300     # more random pulleys
+    python3 tools/run_checks.py path/to/Pulley3MGT.py
+
+Needs numpy. Exit status is 0 when every check passes.
+"""
+import argparse
+import importlib.util
+import math
+import os
+import random
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import fake_fusion as ff  # noqa: E402
+
+SCRIPT = os.path.join(ROOT, 'Pulley3MGT', 'Pulley3MGT.py')
+V170 = os.path.join(ROOT, 'reference', 'Pulley3MGT_v1.7.0.py')
+failures = []
+
+
+def expect(condition, message):
+    if not condition:
+        failures.append(message)
+        print('   FAIL:', message)
+
+
+def load(path, reply='24, 10, 8', verify=None):
+    app = ff.install()
+    app.userInterface.reply = reply
+    spec = importlib.util.spec_from_file_location('pulley_under_test', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.LOG = os.path.join(tempfile.mkdtemp(), 'Pulley3MGT.log')
+    if verify is not None:
+        module.VERIFY = verify
+    return app, module
+
+
+def run(path=None, **kw):
+    app, module = load(path or SCRIPT, **kw)
+    module.run(None)
+    return app, module
+
+
+def boxes(app):
+    return '\n'.join(f'[{title}] {text}' for title, text in app.userInterface.boxes)
+
+
+def created(app):
+    return 'Pulley created' in boxes(app).splitlines()[0]
+
+
+def v15_curve(module, radius, extra):
+    """Groove wall exactly as v1.5.0 built it (arc-following), for comparison."""
+    HALF, DEPTH = module.HALF, module.DEPTH
+    samples = [(-x, d) for x, d in reversed(HALF[1:])] + HALF
+    xs = [x for x, _ in samples]
+    ys = [math.sqrt(radius**2 - x**2) - DEPTH*d/HALF[0][1] for x, d in samples]
+    slopes = [-xs[0]/ys[0]]
+    slopes.extend((ys[i+1] - ys[i-1])/(xs[i+1] - xs[i-1]) for i in range(1, len(xs)-1))
+    slopes.append(-xs[-1]/ys[-1])
+    poles = [(ys[0], xs[0])]
+    for i in range(len(xs)-1):
+        j = i + 1
+        h = (xs[j] - xs[i])/3
+        poles.extend([(ys[i] + h*slopes[i], xs[i] + h), (ys[j] - h*slopes[j], xs[j] - h), (ys[j], xs[j])])
+    weights = module.relief_poles(xs)
+    pts = np.array([(r - w*extra, x) for (r, x), w in zip(poles, weights)])
+    mid = 3*xs.index(0)
+    return ff.Curve([pts[:mid+1], pts[mid:]])
+
+
+def tightest_radii(curve):
+    """(toward the pulley, toward the cutter): limits on clearance and on the 0.01 mm reference offset."""
+    _, d1, d2 = curve.sample()
+    kappa = (d1[:, 0]*d2[:, 1] - d1[:, 1]*d2[:, 0])/np.linalg.norm(d1, axis=1)**3
+    return 1/kappa.max(), -1/kappa.min()
+
+
+def measure(app, module, teeth, extra, clearance):
+    """Edit the three user parameters as a user would, rebuild, and measure."""
+    design = app.activeProduct
+    params = design.userParameters
+    params.itemByName('toothCount').expression = str(teeth)
+    params.itemByName('rootExtraDepth').expression = f'{extra} mm'
+    params.itemByName('printClearance').expression = f'{clearance} mm'
+    design.computeAll()
+    bad = [f'{e.name or type(e).__name__}: {e.errorOrWarningMessage}'
+           for e in design.entries if e.healthState]
+    if bad:
+        return {'errors': bad}
+    blank, cut, count = design.rootComponent.outline()
+    R = teeth*3/math.tau - .381
+    wall = cut.wall
+    centre = wall[np.argmin(np.abs(wall[:, 1]))]
+    ref = v15_curve(module, R, extra).dense(offset=clearance)
+    keep = np.linalg.norm(np.diff(ref, axis=0), axis=1) > 1e-12
+    a, b = ref[:-1][keep], ref[1:][keep]
+    ab = b - a
+    worst, where = 0., 0.
+    for p in wall:
+        t = np.clip(((p - a)*ab).sum(1)/(ab*ab).sum(1), 0, 1)
+        dist = np.min(np.linalg.norm(a + t[:, None]*ab - p, axis=1))
+        if dist > worst:
+            worst, where = dist, abs(p[1])
+    split = next(e for e in design.entries if isinstance(e, ff.Split))
+    return {
+        'count': count,
+        'tip': blank.radius - (R - clearance),
+        'corner': float(np.max(np.abs(np.linalg.norm(wall[[0, -1]], axis=1) - blank.radius))),
+        'mouth': float(wall[-1, 1] - wall[0, 1]),
+        'root': centre[0] - (R - module.DEPTH - extra - clearance),
+        'bump': float(centre[0] - np.min(wall[:, 0])),
+        'vs15': worst, 'at': where,
+        'crease': math.degrees(math.asin(module.MOUTH/blank.radius)),
+        'radii': tightest_radii(split.lower.curve),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument('script', nargs='?', default=SCRIPT)
+    parser.add_argument('--sweep', type=int, default=60, help='random pulleys to generate (default 60)')
+    args = parser.parse_args()
+    script = os.path.abspath(args.script)
+    print('script under test:', script)
+
+    print('\n1. v1.7.0 must be rejected (it took sqrt() of a value in mm^2)')
+    app, _ = run(V170)
+    last = boxes(app).strip().splitlines()[-1]
+    print('  ', last[:60], '...', last[-45:])
+    expect('sqrt() argument has units' in last, 'the stand-in no longer rejects sqrt() of a length')
+
+    print('\n2. default dialog values at each VERIFY level')
+    for verify in ('as-built', 'quick', 'full'):
+        app, module = run(script, verify=verify)
+        lines = sum(1 for _ in open(module.LOG))
+        print(f'   {verify:9} -> {boxes(app).splitlines()[0][:70]} ({lines} log lines)')
+        expect(created(app), f'VERIFY={verify}: {boxes(app)[:300]}')
+
+    print('\n3. dialog input handling')
+    for reply, want in (('12, 6, 5', 'Pulley created'), ('20, 9, 0', 'Pulley created'),
+                        ('120, 10, 25', 'Pulley created'), ('11, 10, 8', '12 teeth and up'),
+                        ('24, 0, 8', 'positive finite width'), ('24, 10, 21', 'bore must fit'),
+                        ('24 10 8', 'three values')):
+        app, _ = run(script, reply=reply, verify='full')
+        text = boxes(app)
+        print(f'   {reply!r:15} -> {text.strip().splitlines()[0][:80]}')
+        expect(want in text, f'input {reply!r}: expected "{want}" in: {text[:200]}')
+
+    print('\n4. live parameter edits on one generated design (all lengths in mm)')
+    app, module = run(script)
+    print('   teeth relief clear |  tip err  corner err  root err   mouth | max dev vs v1.5.0  at |Y| | tip crease')
+    for teeth in (12, 16, 20, 24, 30, 40, 60, 100, 200):
+        for extra, clearance in ((0, 0), (0.3, 0), (0, 0.05), (0.3, 0.05)):
+            m = measure(app, module, teeth, extra, clearance)
+            if 'errors' in m:
+                expect(False, f'{teeth}T relief {extra} clearance {clearance}: {m["errors"]}')
+                continue
+            ok = (m['count'] == teeth and max(abs(m['tip']), m['corner'], abs(m['root'])) < 1e-9
+                  and abs(m['mouth'] - 2*module.MOUTH) < 1e-9)
+            expect(ok, f'{teeth}T relief {extra} clearance {clearance}: {m}')
+            if (extra, clearance) in ((0, 0), (0.3, 0.05)):
+                print(f'   {teeth:5d} {extra:6.2f} {clearance:5.2f} | {m["tip"]:8.1e}  {m["corner"]:9.1e}  '
+                      f'{m["root"]:8.1e}  {m["mouth"]:6.4f} | {m["vs15"]:17.4f}  {m["at"]:6.2f} | {m["crease"]:9.1f} deg')
+
+    print('\n5. limits (informational: these are the edges of the usable parameter range)')
+    for teeth, extra, clearance in ((24, 0.99, 0), (24, 1.2, 0), (24, 0, 0.10), (24, 0, 0.11),
+                                    (8, 0, 0), (7, 0, 0), (24.5, 0, 0)):
+        m = measure(app, module, teeth, extra, clearance)
+        print(f'   teeth {teeth}, relief {extra}, clearance {clearance} ->',
+              (m['errors'][0][:95] if 'errors' in m else 'builds'))
+    m = measure(app, module, 24, 0, 0)
+    print(f'   tightest wall radius at 24T: {m["radii"][0]:.3f} mm toward the pulley (caps printClearance), '
+          f'{m["radii"][1]:.3f} mm toward the cutter')
+    m12 = measure(app, module, 12, 0, 0)
+    print(f'   root-centre bump at 12T, relief 0: {m12["bump"]*1000:.1f} um (0 at 16T and up)')
+
+    print('\n6. Fusion refuses the "identical" pattern -> script retries with "adjust"')
+    ff.FAIL_IDENTICAL = True
+    app, module = run(script)
+    ff.FAIL_IDENTICAL = False
+    pattern = next(e for e in app.activeProduct.entries if isinstance(e, ff.Pattern))
+    used = pattern.settings.patternComputeOption
+    print('   pattern option used:', used, '(2 = adjust)')
+    expect(created(app) and used == ff.PatternComputeOptions.AdjustPatternCompute, 'pattern fallback failed')
+
+    print('\n7. Cancel pressed in the progress dialog')
+    for at, verify in ((6, 'as-built'), (19, 'full')):
+        ff.CANCEL_AT_STEP = at
+        app, module = run(script, verify=verify)
+        ff.CANCEL_AT_STEP = None
+        text = boxes(app)
+        params = app.activeProduct.userParameters
+        restored = [params.itemByName(n).expression for n in ('toothCount', 'rootExtraDepth', 'printClearance')]
+        print(f'   at step {at:2d} ({verify}) -> {text[:40]!r}, parameters {restored}')
+        expect(text.startswith('[] Cancelled.') and restored == ['24', '0 mm', '0 mm']
+               and not any(d.isShowing for d in app.userInterface.dialogs), f'cancel at step {at}: {text[:200]}')
+
+    print(f'\n8. {args.sweep} random pulleys, random VERIFY level')
+    rng = random.Random(7)
+    good = 0
+    for _ in range(args.sweep):
+        teeth = rng.choice([12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 28, 30, 32, 36, 40, 48, 60, 72, 90, 120, 150])
+        R = teeth*3/math.tau - .381
+        bore = rng.choice([0, round(rng.uniform(1, 2*(R - 1.14) - 0.6), 2)])
+        reply = f'{teeth}, {round(rng.uniform(3, 25), 1)}, {bore}'
+        app, _ = run(script, reply=reply, verify=rng.choice(['as-built', 'quick', 'full']))
+        good += created(app)
+        expect(created(app), f'random pulley {reply}: {boxes(app)[:260]}')
+    print(f'   {good} of {args.sweep} created and passed their own dimension check')
+
+    print('\n' + ('ALL CHECKS PASSED' if not failures else f'{len(failures)} CHECK(S) FAILED'))
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
