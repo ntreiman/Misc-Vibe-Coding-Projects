@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.0.0 (2026-12-01)
+
+- New: rack mode. Enter `rack, teeth, face width, base thickness` in the dialog to get a straight
+  3MGT rack with `toothCount`, `rootExtraDepth` and `printClearance` live, built from the same groove
+  cutter: no Move and no `SAG` term (the mouth chord is the land), a dimensioned rectangular blank
+  fixed at its bottom-left corner, one cut, and a Rectangular Pattern along Y at the 3 mm pitch with
+  the Identical compute option and Adjust fallback. The rack groove is the nominal sampled profile
+  exactly, with no tooth-tip crease.
+- The rack runs from Y = -1.5 mm to `toothCount * 3 mm - 1.5 mm`; the land is at X = -printClearance
+  and the base ends at X = -(1.14 mm + base).
+- Dialog, log header, body and DXF sketch names say "pulley" or "rack".
+- Pulley geometry and timeline are unchanged from 1.7.1.
+- `tools/fake_fusion.py` models rectangles with distance dimensions, a fixed corner, rectangular
+  patterns and rack ray queries; `tools/run_checks.py` adds rack dialog cases, random racks and a rack
+  live-edit table.
+- Unrun in Fusion; see `VALIDATION.md`.
+
 ## 1.7.1 (2026-11-30)
 
 - Fix: `CHORD` expression no longer applies `sqrt()` to a value in mm². Fusion's `sqrt()` and `^`

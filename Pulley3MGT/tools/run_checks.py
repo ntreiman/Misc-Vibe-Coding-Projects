@@ -60,7 +60,53 @@ def boxes(app):
 
 
 def created(app):
-    return 'Pulley created' in boxes(app).splitlines()[0]
+    first = boxes(app).splitlines()[0]
+    return 'Pulley created' in first or 'Rack created' in first
+
+
+def measure_rack(app, module, teeth, extra, clearance):
+    """Edit the three user parameters on a generated rack, rebuild, and measure (mm)."""
+    design = app.activeProduct
+    params = design.userParameters
+    params.itemByName('toothCount').expression = str(teeth)
+    params.itemByName('rootExtraDepth').expression = f'{extra} mm'
+    params.itemByName('printClearance').expression = f'{clearance} mm'
+    design.computeAll()
+    bad = [f'{e.name or type(e).__name__}: {e.errorOrWarningMessage}'
+           for e in design.entries if e.healthState]
+    if bad:
+        return {'errors': bad}
+    blank, cut, count = design.rootComponent.outline()
+    wall = cut.wall
+    centre = wall[np.argmin(np.abs(wall[:, 1]))]
+    # Nominal groove: the sampled profile itself, mouth on the land, offset by the clearance.
+    ref = ff.Curve(_nominal_halves(module, extra)).dense(offset=clearance)
+    keep = np.linalg.norm(np.diff(ref, axis=0), axis=1) > 1e-12
+    a, b = ref[:-1][keep], ref[1:][keep]
+    ab = b - a
+    worst = 0.
+    for p in wall:
+        t = np.clip(((p - a)*ab).sum(1)/(ab*ab).sum(1), 0, 1)
+        worst = max(worst, float(np.min(np.linalg.norm(a + t[:, None]*ab - p, axis=1))))
+    return {
+        'count': count,
+        'land': blank.x1 + clearance,                      # Land face should sit at X = -clearance.
+        'length': blank.y1 - blank.y0 - 3*teeth,          # Rack length should be 3 mm * teeth.
+        'start': blank.y0 + 1.5,                          # First groove centred at Y = 0.
+        'corner': float(np.max(np.abs(wall[[0, -1], 0] - blank.x1))),  # Mouth corners on the land.
+        'mouth': float(wall[-1, 1] - wall[0, 1]),
+        'root': centre[0] + module.DEPTH + extra + clearance,
+        'vs_nominal': worst,
+    }
+
+
+def _nominal_halves(module, extra):
+    """Pole pairs of the nominal groove at this relief, in the stand-in's (X, Y) order."""
+    poles, knots = module.groove_spline()
+    xs = sorted(set(knots))
+    pts = np.array([(r - w*extra, x) for (r, x), w in zip(poles, module.relief_poles(xs))])
+    mid = 3*xs.index(0)
+    return [pts[:mid+1], pts[mid:]]
 
 
 def v15_curve(module, radius, extra):
@@ -133,7 +179,7 @@ def measure(app, module, teeth, extra, clearance):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument('script', nargs='?', default=SCRIPT)
-    parser.add_argument('--sweep', type=int, default=60, help='random pulleys to generate (default 60)')
+    parser.add_argument('--sweep', type=int, default=60, help='random pulleys and racks to generate (default 60)')
     args = parser.parse_args()
     script = os.path.abspath(args.script)
     print('script under test:', script)
@@ -155,7 +201,9 @@ def main():
     for reply, want in (('12, 6, 5', 'Pulley created'), ('20, 9, 0', 'Pulley created'),
                         ('120, 10, 25', 'Pulley created'), ('11, 10, 8', '12 teeth and up'),
                         ('24, 0, 8', 'positive finite width'), ('24, 10, 21', 'bore must fit'),
-                        ('24 10 8', 'three values')):
+                        ('24 10 8', 'three values'), ('rack, 10, 10, 4', 'Rack created'),
+                        ('RACK, 2, 6, 1.5', 'Rack created'), ('rack, 1, 10, 4', 'at least 2 teeth'),
+                        ('rack, 10, 10, 0', 'positive base thickness'), ('rack, 10, 10', 'three values')):
         app, _ = run(script, reply=reply, verify='full')
         text = boxes(app)
         print(f'   {reply!r:15} -> {text.strip().splitlines()[0][:80]}')
@@ -210,18 +258,62 @@ def main():
         expect(text.startswith('[] Cancelled.') and restored == ['24', '0 mm', '0 mm']
                and not any(d.isShowing for d in app.userInterface.dialogs), f'cancel at step {at}: {text[:200]}')
 
-    print(f'\n8. {args.sweep} random pulleys, random VERIFY level')
+    print(f'\n8. {args.sweep} random pulleys and racks, random VERIFY level')
     rng = random.Random(7)
-    good = 0
+    good = racks = 0
     for _ in range(args.sweep):
-        teeth = rng.choice([12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 28, 30, 32, 36, 40, 48, 60, 72, 90, 120, 150])
-        R = teeth*3/math.tau - .381
-        bore = rng.choice([0, round(rng.uniform(1, 2*(R - 1.14) - 0.6), 2)])
-        reply = f'{teeth}, {round(rng.uniform(3, 25), 1)}, {bore}'
+        if rng.random() < 0.3:
+            racks += 1
+            teeth = rng.choice([2, 3, 5, 8, 10, 16, 25, 40, 100])
+            reply = f'rack, {teeth}, {round(rng.uniform(3, 25), 1)}, {round(rng.uniform(0.5, 8), 2)}'
+        else:
+            teeth = rng.choice([12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 24, 25, 28, 30, 32, 36, 40, 48, 60, 72, 90, 120, 150])
+            R = teeth*3/math.tau - .381
+            bore = rng.choice([0, round(rng.uniform(1, 2*(R - 1.14) - 0.6), 2)])
+            reply = f'{teeth}, {round(rng.uniform(3, 25), 1)}, {bore}'
         app, _ = run(script, reply=reply, verify=rng.choice(['as-built', 'quick', 'full']))
         good += created(app)
-        expect(created(app), f'random pulley {reply}: {boxes(app)[:260]}')
-    print(f'   {good} of {args.sweep} created and passed their own dimension check')
+        expect(created(app), f'random {reply}: {boxes(app)[:260]}')
+    print(f'   {good} of {args.sweep} created and passed their own dimension check ({racks} racks)')
+
+    print('\n9. rack: live parameter edits on one generated rack (all lengths in mm)')
+    app, module = run(script, reply='rack, 24, 10, 5')
+    expect(created(app), f'rack default: {boxes(app)[:300]}')
+    lines = sum(1 for _ in open(module.LOG))
+    print(f'   as-built -> {boxes(app).splitlines()[0][:70]} ({lines} log lines)')
+    expect(not any(isinstance(e, ff.Move) for e in app.activeProduct.entries), 'rack should not use a Move')
+    print('   teeth relief clear | land err  length err  start err  corner err  root err   mouth | max dev vs nominal')
+    for teeth in (2, 3, 10, 24, 100):
+        for extra, clearance in ((0, 0), (0.3, 0), (0, 0.05), (0.3, 0.05), (0.99, 0.10)):
+            m = measure_rack(app, module, teeth, extra, clearance)
+            if 'errors' in m:
+                expect(False, f'rack {teeth}T relief {extra} clearance {clearance}: {m["errors"]}')
+                continue
+            errs = [abs(m[k]) for k in ('land', 'length', 'start', 'corner', 'root')]
+            ok = m['count'] == teeth and max(errs) < 1e-9 and abs(m['mouth'] - 2*module.MOUTH) < 1e-9
+            expect(ok, f'rack {teeth}T relief {extra} clearance {clearance}: {m}')
+            expect(m['vs_nominal'] < 1e-6, f'rack {teeth}T groove differs from nominal by {m["vs_nominal"]:.2e} mm')
+            if (extra, clearance) in ((0, 0), (0.3, 0.05)):
+                print(f'   {teeth:5d} {extra:6.2f} {clearance:5.2f} | {m["land"]:8.1e}  {m["length"]:10.1e}  '
+                      f'{m["start"]:9.1e}  {m["corner"]:10.1e}  {m["root"]:8.1e}  {m["mouth"]:6.4f} | {m["vs_nominal"]:.1e}')
+    for teeth, extra, clearance in ((24, 1.2, 0), (24, 0, 0.11), (1, 0, 0), (24.5, 0, 0)):
+        m = measure_rack(app, module, teeth, extra, clearance)
+        print(f'   limits: teeth {teeth}, relief {extra}, clearance {clearance} ->',
+              (m['errors'][0][:95] if 'errors' in m else 'builds'))
+        expect('errors' in m, f'rack limit case {teeth}, {extra}, {clearance} should fail')
+    ff.FAIL_IDENTICAL = True
+    app, module = run(script, reply='rack, 12, 10, 4')
+    ff.FAIL_IDENTICAL = False
+    pattern = next(e for e in app.activeProduct.entries if isinstance(e, ff.RectPattern))
+    expect(created(app) and pattern.settings.patternComputeOption == ff.PatternComputeOptions.AdjustPatternCompute,
+           'rack pattern fallback failed')
+    print('   rack pattern fallback to "adjust": ok')
+    ff.CANCEL_AT_STEP = 8
+    app, module = run(script, reply='rack, 12, 10, 4', verify='full')
+    ff.CANCEL_AT_STEP = None
+    text = boxes(app)
+    expect(text.startswith('[] Cancelled.'), f'rack cancel: {text[:200]}')
+    print('   rack cancel at step 8: ok')
 
     print('\n' + ('ALL CHECKS PASSED' if not failures else f'{len(failures)} CHECK(S) FAILED'))
     return 1 if failures else 0

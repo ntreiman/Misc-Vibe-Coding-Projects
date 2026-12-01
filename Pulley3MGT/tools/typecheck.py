@@ -39,10 +39,10 @@ SIGNATURES = [
     ('def section_face(root):', f'def section_face(root: {C}):'),
     ('def project_face(root, face, name):', f'def project_face(root: {C}, face: adsk.fusion.BRepFace, name: str):'),
     ('def discard_bodies(root):', f'def discard_bodies(root: {C}):'),
-    ('def build_groove(root):', f'def build_groove(root: {C}):'),
-    ('def check_dimensions(design, root, count, depth, clearance, teeth, width, bore):',
+    ('def build_groove(root, rack=False):', f'def build_groove(root: {C}, rack: bool = False):'),
+    ('def check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack=False, base=0.):',
      f'def check_dimensions(design: adsk.fusion.Design, root: {C}, count: {P}, depth: {P}, '
-     f'clearance: {P}, teeth: int, width: float, bore: float):'),
+     f'clearance: {P}, teeth: int, width: float, bore: float, rack: bool = False, base: float = 0.):'),
     ('import traceback\n', 'import traceback\nimport adsk\nimport adsk.core\nimport adsk.fusion\n'),
 ]
 EXPECTED = (

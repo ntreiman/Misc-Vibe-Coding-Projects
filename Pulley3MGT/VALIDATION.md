@@ -1,6 +1,6 @@
-# Validation: Pulley3MGT v1.7.1
+# Validation: Pulley3MGT v2.0.0
 
-v1.7.1 has not been run in Fusion. Everything below marked **simulated** comes from
+v2.0.0 has not been run in Fusion, and neither had v1.7.1 before it. Everything below marked **simulated** comes from
 `tools/fake_fusion.py`, a numerical stand-in, not from Fusion. The purpose of this document is to say
 exactly which claims rest on which evidence, and where a real run will most likely fail first.
 
@@ -25,11 +25,14 @@ calls newer than the stubs, which were checked against Autodesk's reference inst
   <https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/CircularPatternFeatureInput_patternComputeOption.htm>
   <https://www.autodesk.com/products/fusion-360/blog/autodesk-fusion-mirror-and-pattern-compute-options/>
 
-Last run (2026-11-30): 30 pyright errors, all 30 known stub artifacts, 0 to review.
+Last run (2026-12-01, v2.0.0): 33 pyright errors, all 33 known stub artifacts, 0 to review. The rack
+additions (`SketchLines.addTwoPointRectangle`, `SketchDimensions.addDistanceDimension`,
+`SketchPoint.isFixed`, `DimensionOrientations`, `RectangularPatternFeatures.createInput`,
+`PatternDistanceType`) all exist in the 2022 stubs with the call shapes used.
 
 ### Script logic and expressions (`tools/run_checks.py`, simulated)
 
-Last run (2026-11-30): `ALL CHECKS PASSED`.
+Last run (2026-12-01, v2.0.0): `ALL CHECKS PASSED`.
 
 - The v1.7.0 reference script is rejected by the stand-in's unit tracking (negative test for the
   `sqrt()` units bug).
@@ -50,8 +53,13 @@ Last run (2026-11-30): `ALL CHECKS PASSED`.
 - If Fusion refuses the Identical pattern, the script retries with Adjust and still finishes.
 - Cancel pressed at step 6 (as-built) and at step 19 (full verify) ends cleanly, with the three
   user parameters restored to their requested values and no dialog left showing.
-- 60 random pulleys (12 to 150 teeth, random width, bore and `VERIFY` level) all built and passed the
-  script's own ray checks; `--sweep 300` has also passed.
+- 60 random parts (47 pulleys of 12 to 150 teeth, 13 racks of 2 to 100 teeth, random width, bore or
+  base, and `VERIFY` level) all built and passed the script's own ray checks.
+- Rack (simulated): for 5 tooth counts (2 to 100) × 5 relief/clearance combinations edited live on one
+  design, the land plane, rack length, first-groove position, mouth corners and root depth hit their
+  targets to 1e-15 mm, and the groove wall matches the nominal sampled profile to 1e-15 mm. The same
+  relief and clearance limits apply as for the pulley; 1 tooth and non-integer counts are rejected at
+  the pattern. No Move feature is created. The Identical-to-Adjust fallback and Cancel both work.
 
 ### The expression rule behind the v1.7.0 bug
 
@@ -76,6 +84,15 @@ most likely first:
 | `Cut first groove` | The cutter's mouth corners lie on the blank's cylinder to within numerical noise. v1.5.0 had the same coincidence, bit-exact and tangent; here it is a crossing at a few degrees, after an offset round trip. | If the boolean fails or leaves sliver faces, this is the cause. No clean fix is known (see dead ends in `CHANGELOG.md`). |
 | `Pattern groove around the pulley` | Identical compute option. | Raises: the script already retries with Adjust. Wrong result or a stall: set `PATTERN_COMPUTE = 'adjust'`. |
 | `Verify: ...` | Ray probes, mostly inherited. The `flank` probe is new. | A reported mismatch is a real finding. Compare the measured value with the expectation in `check_dimensions`. |
+
+Rack mode adds these, in timeline order:
+
+| Last log line | What is untested there | If it fails |
+|---|---|---|
+| `Sketch and extrude rack blank` | Dimensioning a rectangle from `addTwoPointRectangle` with two `addDistanceDimension` calls and a fixed corner. The stand-in assumes the rectangle's own horizontal/vertical constraints plus the fixed corner leave the dimensions to grow only toward +X and +Y. | If a dimension change moves the wrong side (Fusion solves an underconstrained sketch its own way), the land or the rack start will be off by the change. Check `blank.profiles.count == 1` and the two expressions in the sketch. |
+| `Cut first groove` (rack) | The cutter's mouth corners lie exactly on the land plane X = -printClearance, a crossing at the flat end tangent. | Same coincidence class as the pulley, but planar; a boolean failure here would also show on the pulley. |
+| `Pattern groove along the rack` | `RectangularPatternFeatures.createInput` with the Y construction axis, spacing distance type and `toothCount` quantity. The sign of the direction is assumed to be +Y. | If the grooves run off the -Y end, negate the spacing expression (`-3 mm`) or flip the blank. Raises: the script retries with Adjust. |
+| `Verify: ...` (rack) | New probes along -X at Y = 0, 1.5 mm, 3 mm × (teeth // 2) and 0.7136 mm. | Measured X should be -(1.14 + relief + clearance) at the roots and -clearance at the tip. |
 
 Performance is also unmeasured. The expectation, not a fact: similar to or faster than v1.5.0 per
 rebuild, since the offsets now touch 2 faces instead of 3 per tooth and the pattern no longer

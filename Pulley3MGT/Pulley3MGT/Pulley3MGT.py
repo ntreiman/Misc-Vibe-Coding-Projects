@@ -1,11 +1,12 @@
-"""3MGT pulley. Dimensions in mm; Fusion geometry uses cm.
+"""3MGT pulley or rack. Dimensions in mm; Fusion geometry uses cm.
 Symmetrized nominal groove samples from droftarts' parametric pulley:
 https://github.com/rbuckland/openscad.parametric-pulley
 
 Tooth count, root relief and print clearance are live user parameters.
 The groove outline is one fixed shape, referenced to the chord across its
 mouth; tooth count only changes how far it sits from the axis, the blank
-diameter and the pattern quantity.
+diameter and the pattern quantity. A rack uses the same cutter on a
+straight land, patterned along Y at the 3 mm pitch.
 """
 import math
 import os
@@ -40,6 +41,7 @@ CHORD = f'(sqrt(({LAND} / 1 mm)^2 - {MOUTH}^2) * 1 mm)'
 # root relief keeps the root at DEPTH + rootExtraDepth below the land.
 SAG = f'({LAND} - {CHORD})'
 RELIEF_STATIONS = (-0.2, 1.0)  # Reliefs (mm) the loft interpolates between.
+PITCH = 3.0  # mm. The rack is patterned at this spacing along Y.
 
 # Verification level. Every case beyond the as-built one is a full rebuild.
 # 'as-built': measure the pulley as generated, no rebuilds.
@@ -55,7 +57,7 @@ PATTERN_COMPUTE = 'identical'
 # Every step is appended here before it starts, so after a stall or a force
 # quit the last line names the step Fusion was working on.
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Pulley3MGT.log')
-VERSION = '1.7.1'
+VERSION = '2.0.0'
 _progress = None
 _started = [0.0, 0.0]  # Script start, current step start.
 
@@ -205,13 +207,17 @@ def discard_bodies(root):
         root.features.removeFeatures.add(root.bRepBodies.item(0))
 
 
-def build_groove(root):
+def build_groove(root, rack=False):
     """Return a sketch holding the live cutter profile for one groove.
 
     1. Loft between two root reliefs and section it at the requested relief.
     2. Extrude that outline, offset its groove walls by printClearance and
        move it out to the pulley. Clearance is applied here, not to the
        finished pulley, so it follows the pattern when toothCount changes.
+
+    For a rack the land is the plane X = -printClearance, which is exactly
+    where the offset cutter's mouth corners already sit, so there is no Move
+    and no SAG term: the mouth chord is the land.
     """
     import adsk.core as ac
     import adsk.fusion as af
@@ -225,7 +231,8 @@ def build_groove(root):
     tool = lofts.add(settings)
     tool.name = 'Interpolate groove depth'
     step('Split loft at requested root relief')
-    plane = section_plane(root, f'{PARAM} - {SAG} - 4 mm', 'Root relief section')
+    sag = '0 mm' if rack else SAG
+    plane = section_plane(root, f'{PARAM} - {sag} - 4 mm', 'Root relief section')
     splits = root.features.splitBodyFeatures
     split = splits.add(splits.createInput(tool.bodies.item(0), plane, True))
     split.name = 'Section at requested root relief'
@@ -252,26 +259,32 @@ def build_groove(root):
             raise RuntimeError('Groove cutter has no curved walls to offset.')
         settings = offsets.createInput(walls, value.createByString(expression))
         offsets.add(settings).name = name
-    step('Move cutter out to the pulley')
-    moved = ac.ObjectCollection.create()
-    moved.add(root.bRepBodies.item(0))
-    moves = root.features.moveFeatures
-    settings = moves.createInput2(moved)
-    # The clearance offset pulls the mouth corners in by printClearance;
-    # adding it back lands them exactly on the reduced land circle.
-    settings.defineAsTranslateXYZ(value.createByString(f'{CHORD} + {CLEARANCE}'),
-                                  value.createByReal(0), value.createByReal(0), True)
-    moves.add(settings).name = 'Move groove to pulley'
+    if not rack:
+        step('Move cutter out to the pulley')
+        moved = ac.ObjectCollection.create()
+        moved.add(root.bRepBodies.item(0))
+        moves = root.features.moveFeatures
+        settings = moves.createInput2(moved)
+        # The clearance offset pulls the mouth corners in by printClearance;
+        # adding it back lands them exactly on the reduced land circle.
+        settings.defineAsTranslateXYZ(value.createByString(f'{CHORD} + {CLEARANCE}'),
+                                      value.createByReal(0), value.createByReal(0), True)
+        moves.add(settings).name = 'Move groove to pulley'
     groove = project_face(root, section_face(root)[1], '3MGT groove cutter outline')
     discard_bodies(root)
     return groove
 
 
-def check_dimensions(design, root, count, depth, clearance, teeth, width, bore):
-    """Measure actual surface hits. Always restore the requested parameter values."""
+def check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack=False, base=0.):
+    """Measure actual surface hits. Always restore the requested parameter values.
+
+    For a pulley the probes are radial; for a rack they run along -X from
+    above the land. Either way `far - travelled` is the coordinate of the
+    hit (radius, or X), compared with where the surface should be.
+    """
     import adsk.core as ac
     import adsk.fusion as af
-    trial = min(.05, (land_radius(teeth) - DEPTH - bore/2)/5)
+    trial = min(.05, base/5 if rack else (land_radius(teeth) - DEPTH - bore/2)/5)
     if trial < .002:
         return 'Parameter sweep skipped because the bore is very close to the groove root.'
     knobs = (count, depth, clearance)
@@ -318,21 +331,31 @@ def check_dimensions(design, root, count, depth, clearance, teeth, width, bore):
                 if getattr(entity, 'healthState', None) == af.FeatureHealthStates.ErrorFeatureHealthState:
                     failed = True
                     rows.append(f'{case}, {entity.name}: {entity.errorOrWarningMessage}')
-            radius = land_radius(n)
-            step_angle = math.tau/n
-            far = radius + 2
             probes = []
-            for label, angle, expected in [('seed root', 0, radius-DEPTH-d-c),
-                                          ('pattern root', (n//2)*step_angle, radius-DEPTH-d-c),
-                                          ('tooth tip', step_angle/2, radius-c)]:
-                cs, sn = math.cos(angle), math.sin(angle)
-                probes.append((label, expected, reach(far*cs, far*sn, -cs, -sn)))
-            if c == 0:
-                # Flank sample outside the root blend: confirms the groove
-                # sits on its mouth chord for this tooth count.
-                y, sample = HALF[5]
-                expected = math.sqrt(radius**2 - MOUTH**2) - DEPTH*sample/HALF[0][1]
-                probes.append(('flank', expected, reach(far, y, -1, 0)))
+            if rack:
+                far = 2.0  # Above the land (X = -clearance), looking down -X.
+                for label, y, expected in [('seed root', 0, -DEPTH-d-c),
+                                          ('pattern root', (n//2)*PITCH, -DEPTH-d-c),
+                                          ('tooth tip', PITCH/2, -c)]:
+                    probes.append((label, expected, reach(far, y, -1, 0)))
+                if c == 0:
+                    y, sample = HALF[5]
+                    probes.append(('flank', -DEPTH*sample/HALF[0][1], reach(far, y, -1, 0)))
+            else:
+                radius = land_radius(n)
+                step_angle = math.tau/n
+                far = radius + 2
+                for label, angle, expected in [('seed root', 0, radius-DEPTH-d-c),
+                                              ('pattern root', (n//2)*step_angle, radius-DEPTH-d-c),
+                                              ('tooth tip', step_angle/2, radius-c)]:
+                    cs, sn = math.cos(angle), math.sin(angle)
+                    probes.append((label, expected, reach(far*cs, far*sn, -cs, -sn)))
+                if c == 0:
+                    # Flank sample outside the root blend: confirms the groove
+                    # sits on its mouth chord for this tooth count.
+                    y, sample = HALF[5]
+                    expected = math.sqrt(radius**2 - MOUTH**2) - DEPTH*sample/HALF[0][1]
+                    probes.append(('flank', expected, reach(far, y, -1, 0)))
             for label, expected, travelled in probes:
                 measured = None if travelled is None else far - travelled
                 if measured is None or abs(measured-expected) > .01:
@@ -363,30 +386,47 @@ def run(context):
     doc = None
     try:
         values, cancel = ui.inputBox(
-            'Pulley teeth, face width (mm), bore diameter (mm; 0 for solid)',
-            f'Generate 3MGT pulley v{VERSION}', '24, 10, 8')
+            'Pulley: teeth, face width (mm), bore diameter (mm; 0 for solid)\n'
+            'Rack:   rack, teeth, face width (mm), base thickness under the roots (mm)',
+            f'Generate 3MGT pulley or rack v{VERSION}', '24, 10, 8')
         if cancel:
             return
         parts = [v.strip() for v in values.split(',')]
+        rack = bool(parts) and parts[0].lower() == 'rack'
+        if rack:
+            parts = parts[1:]
         if len(parts) != 3:
-            raise ValueError('Enter three values separated by commas: teeth, face width, bore diameter.')
-        teeth, width, bore = int(parts[0]), float(parts[1]), float(parts[2])
-        if teeth < 12 or not math.isfinite(width) or width <= 0:
-            raise ValueError('This approximation supports 12 teeth and up. Enter at least 12 teeth and a positive finite width.')
-        radius = land_radius(teeth)
-        if not 0 <= bore < 2 * (radius - DEPTH):
-            raise ValueError('The bore must fit inside the groove roots.')
-        pitch_angle = math.tau / teeth
-        land = pitch_angle - 2 * math.asin(MOUTH / radius)
-        if land <= 0:
-            raise ValueError('Grooves overlap at this tooth count.')
+            raise ValueError('Enter three values separated by commas: teeth, face width, bore diameter '
+                             '(or: rack, teeth, face width, base thickness).')
+        teeth, width, third = int(parts[0]), float(parts[1]), float(parts[2])
+        if not math.isfinite(width) or width <= 0:
+            raise ValueError('Enter a positive finite width for the face.')
+        bore = base = 0.
+        if rack:
+            base = third
+            if teeth < 2:
+                raise ValueError('A rack needs at least 2 teeth.')
+            if not math.isfinite(base) or base <= 0:
+                raise ValueError('Enter a positive base thickness under the groove roots.')
+        else:
+            bore = third
+            if teeth < 12:
+                raise ValueError('This approximation supports 12 teeth and up. Enter at least 12 teeth.')
+            radius = land_radius(teeth)
+            if not 0 <= bore < 2 * (radius - DEPTH):
+                raise ValueError('The bore must fit inside the groove roots.')
+            pitch_angle = math.tau / teeth
+            land = pitch_angle - 2 * math.asin(MOUTH / radius)
+            if land <= 0:
+                raise ValueError('Grooves overlap at this tooth count.')
+        kind = 'rack' if rack else 'pulley'
 
         _started[0] = time.time()
         _started[1] = 0.0
         try:
             with open(LOG, 'w') as log:
-                log.write(f'3MGT pulley v{VERSION}, {teeth} teeth, {width:g} mm wide, '
-                          f'{bore:g} mm bore, {time.ctime()}\n')
+                log.write(f'3MGT {kind} v{VERSION}, {teeth} teeth, {width:g} mm wide, '
+                          f'{bore:g} mm bore, {base:g} mm base, {time.ctime()}\n')
         except OSError:
             pass
         step('Create design and parameters')
@@ -398,7 +438,7 @@ def run(context):
         value = adsk.core.ValueInput
         count = design.userParameters.add(
             TEETH, value.createByString(str(teeth)), '',
-            'Number of teeth. Whole number, 12 or more; the bore must still fit inside the groove roots.')
+            'Number of teeth. Whole number; a pulley needs 12 or more and the bore must still fit inside the groove roots; a rack needs 2 or more.')
         depth = design.userParameters.add(PARAM, value.createByString('0 mm'), 'mm',
                                           'Additional radial groove depth. Use 0 mm to below 1 mm, allowing room for the bore.')
         clearance = design.userParameters.add(
@@ -409,40 +449,77 @@ def run(context):
         _progress = ui.createProgressDialog()
         _progress.cancelButtonText = 'Cancel'
         _progress.isCancelButtonShown = True
-        _progress.show(f'3MGT pulley v{VERSION}', 'Building groove', 0, 20, 0)
+        _progress.show(f'3MGT {kind} v{VERSION}', 'Building groove', 0, 20, 0)
         op = af.FeatureOperations
         extrudes = root.features.extrudeFeatures
         height = value.createByReal(width/10)
-        groove = build_groove(root)
-        step('Sketch and extrude pulley blank')
-        blank = root.sketches.add(root.xYConstructionPlane)
-        blank.name = 'Pulley blank and bore'
-        circles = blank.sketchCurves.sketchCircles
-        rim = circles.addByCenterRadius(blank.originPoint, radius/10)
-        diameter = blank.sketchDimensions.addDiameterDimension(
-            rim, adsk.core.Point3D.create(radius/10, radius/10, 0))
-        diameter.parameter.expression = f'2 * {LAND}'
-        if bore:
-            circles.addByCenterRadius(blank.originPoint, bore/20)
-        annulus = next(p for p in blank.profiles if p.profileLoops.count == (2 if bore else 1))
-        extrudes.addSimple(annulus, height, op.NewBodyFeatureOperation)
+        groove = build_groove(root, rack)
+        if rack:
+            step('Sketch and extrude rack blank')
+            blank = root.sketches.add(root.xYConstructionPlane)
+            blank.name = 'Rack blank'
+            point = adsk.core.Point3D.create
+            # Land at X = 0 (minus clearance), base below the roots, first
+            # groove centred at Y = 0 so the rack runs from -PITCH/2.
+            x0, y0 = -(DEPTH + base), -PITCH/2
+            rect = blank.sketchCurves.sketchLines.addTwoPointRectangle(
+                point(x0/10, y0/10, 0), point(0, (y0 + PITCH*teeth)/10, 0))
+            ends = [p for line in rect for p in (line.startSketchPoint, line.endSketchPoint)]
+
+            def at(x, y):
+                return next(p for p in ends if abs(p.geometry.x - x/10) < 1e-9 and abs(p.geometry.y - y/10) < 1e-9)
+            corner = at(x0, y0)
+            corner.isFixed = True
+            orient = af.DimensionOrientations
+            dims = blank.sketchDimensions
+            thickness = dims.addDistanceDimension(corner, at(0, y0), orient.HorizontalDimensionOrientation,
+                                                  point(x0/20, (y0 - 1)/10, 0))
+            thickness.parameter.expression = f'{DEPTH + base:g} mm - {CLEARANCE}'
+            length = dims.addDistanceDimension(corner, at(x0, y0 + PITCH*teeth), orient.VerticalDimensionOrientation,
+                                               point((x0 - 1)/10, 0, 0))
+            length.parameter.expression = f'{TEETH} * {PITCH:g} mm'
+            if blank.profiles.count != 1:
+                raise RuntimeError('Expected one rectangular rack profile.')
+            extrudes.addSimple(blank.profiles.item(0), height, op.NewBodyFeatureOperation)
+        else:
+            step('Sketch and extrude pulley blank')
+            blank = root.sketches.add(root.xYConstructionPlane)
+            blank.name = 'Pulley blank and bore'
+            circles = blank.sketchCurves.sketchCircles
+            rim = circles.addByCenterRadius(blank.originPoint, radius/10)
+            diameter = blank.sketchDimensions.addDiameterDimension(
+                rim, adsk.core.Point3D.create(radius/10, radius/10, 0))
+            diameter.parameter.expression = f'2 * {LAND}'
+            if bore:
+                circles.addByCenterRadius(blank.originPoint, bore/20)
+            annulus = next(p for p in blank.profiles if p.profileLoops.count == (2 if bore else 1))
+            extrudes.addSimple(annulus, height, op.NewBodyFeatureOperation)
         if groove.profiles.count != 1:
             raise RuntimeError('Expected one closed groove cutter.')
         step('Cut first groove')
         cut = extrudes.addSimple(groove.profiles.item(0), height, op.CutFeatureOperation)
         cut.name = 'Cut first groove'
-        step('Pattern groove around the pulley')
-        patterns = root.features.circularPatternFeatures
+        step('Pattern groove along the rack' if rack else 'Pattern groove around the pulley')
 
         def pattern_grooves(option):
             seeds = adsk.core.ObjectCollection.create()
             seeds.add(cut)
-            settings = patterns.createInput(seeds, root.zConstructionAxis)
-            settings.quantity = value.createByString(TEETH)
-            settings.totalAngle = value.createByString('360 deg')
-            settings.isSymmetric = False
-            settings.patternComputeOption = option
-            patterns.add(settings)
+            if rack:
+                linear = root.features.rectangularPatternFeatures
+                along = linear.createInput(
+                    seeds, root.yConstructionAxis, value.createByString(TEETH),
+                    value.createByString(f'{PITCH:g} mm'),
+                    af.PatternDistanceType.SpacingPatternDistanceType)
+                along.patternComputeOption = option
+                linear.add(along)
+            else:
+                circular = root.features.circularPatternFeatures
+                around = circular.createInput(seeds, root.zConstructionAxis)
+                around.quantity = value.createByString(TEETH)
+                around.totalAngle = value.createByString('360 deg')
+                around.isSymmetric = False
+                around.patternComputeOption = option
+                circular.add(around)
 
         compute = af.PatternComputeOptions
         if PATTERN_COMPUTE == 'identical':
@@ -454,12 +531,12 @@ def run(context):
         else:
             pattern_grooves(compute.AdjustPatternCompute)
         body = root.bRepBodies.item(0)
-        body.name = f'3MGT pulley x {width:g} mm'
+        body.name = f'3MGT {kind} x {width:g} mm'
         # Project the planar end face with associativity for a live DXF sketch.
         step('Project DXF outline')
         top = max(body.faces, key=lambda face: face.pointOnFace.z)
         outline = root.sketches.add(root.xYConstructionPlane)
-        outline.name = '3MGT pulley - DXF outline'
+        outline.name = f'3MGT {kind} - DXF outline'
         outline.project2([top], True)
         outline.isLightBulbOn = False
         app.activeViewport.fit()
@@ -467,7 +544,7 @@ def run(context):
         if any(parameter is None for parameter in knobs):
             raise RuntimeError('A required user parameter is missing from the pulley design.')
         try:
-            report = check_dimensions(design, root, count, depth, clearance, teeth, width, bore)
+            report = check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack, base)
         except Cancelled:
             raise
         except Exception:
@@ -476,15 +553,15 @@ def run(context):
         _progress.hide()
         _progress = None
         if report:
-            ui.messageBox('Pulley retained for inspection. Dimension checks are incomplete or failed.\n\n'
-                          + report, f'3MGT pulley v{VERSION} - verification')
+            ui.messageBox(f'{kind.capitalize()} retained for inspection. Dimension checks are incomplete or failed.\n\n'
+                          + report, f'3MGT {kind} v{VERSION} - verification')
             return
         ui.messageBox(
-            f'Pulley created in the design tab "{doc.name}".\n\n'
+            f'{kind.capitalize()} created in the design tab "{doc.name}".\n\n'
             + '\n'.join(f'{parameter.name} = {parameter.expression}' for parameter in knobs)
             + '\n\nIn this tab, open Solid > Modify > Change Parameters. '
               'All three settings are under User Parameters and marked as favorites.',
-            f'3MGT pulley v{VERSION}')
+            f'3MGT {kind} v{VERSION}')
 
     except ValueError as err:
         ui.messageBox(str(err))

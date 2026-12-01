@@ -286,6 +286,14 @@ class PatternComputeOptions:
     OptimizedPatternCompute, IdenticalPatternCompute, AdjustPatternCompute = range(3)
 
 
+class PatternDistanceType:
+    ExtentPatternDistanceType, SpacingPatternDistanceType = 0, 1
+
+
+class DimensionOrientations:
+    AlignedDimensionOrientation, HorizontalDimensionOrientation, VerticalDimensionOrientation = 0, 1, 2
+
+
 class FeatureHealthStates:
     HealthyFeatureHealthState, WarningFeatureHealthState, ErrorFeatureHealthState = range(3)
 
@@ -431,6 +439,8 @@ class SectionBody(Body):
 
 
 class SketchPoint:
+    isFixed = False
+
     def __init__(self, x, y):
         self.geometry = Point3D(x, y, 0)
 
@@ -450,13 +460,49 @@ class Sketch(Entry):
     def __init__(self, design, plane):
         self.design, self.plane = design, plane
         self.splines, self.lines, self.circles = [], [], []
+        self.rect, self.corners, self.dims = None, [], []
         self.face = self.snapshot = None
         self.originPoint = SketchPoint(0, 0)
         self.sketchCurves = types.SimpleNamespace(
             sketchFixedSplines=types.SimpleNamespace(addByNurbsCurve=self._spline),
-            sketchLines=types.SimpleNamespace(addByTwoPoints=self._line),
+            sketchLines=types.SimpleNamespace(addByTwoPoints=self._line,
+                                              addTwoPointRectangle=self._rectangle),
             sketchCircles=types.SimpleNamespace(addByCenterRadius=self._circle))
-        self.sketchDimensions = types.SimpleNamespace(addDiameterDimension=self._diameter)
+        self.sketchDimensions = types.SimpleNamespace(addDiameterDimension=self._diameter,
+                                                      addDistanceDimension=self._distance)
+
+    def _rectangle(self, p1, p2):
+        """Four lines sharing corner SketchPoints, as Fusion's addTwoPointRectangle."""
+        assert self.rect is None and not self.lines and not self.splines and not self.circles
+        (x0, y0), (x1, y1) = _xy(p1), _xy(p2)
+        assert x1 > x0 and y1 > y0, 'stand-in expects the rectangle drawn min corner to max corner'
+        self.rect = [x0*10, y0*10, x1*10, y1*10]  # mm
+        self.corners = [SketchPoint(x0, y0), SketchPoint(x1, y0), SketchPoint(x1, y1), SketchPoint(x0, y1)]
+        lines = [types.SimpleNamespace(startSketchPoint=a, endSketchPoint=b)
+                 for a, b in zip(self.corners, self.corners[1:] + self.corners[:1])]
+        self.lines.extend(lines)
+        return lines
+
+    def _distance(self, a, b, orientation, text_point, driving=True):
+        assert self.rect is not None, 'stand-in only dimensions rectangles'
+        assert a in self.corners and b in self.corners and a is not b
+        assert orientation in (DimensionOrientations.HorizontalDimensionOrientation,
+                               DimensionOrientations.VerticalDimensionOrientation)
+        dim = types.SimpleNamespace(a=a, b=b, orientation=orientation, expression=None)
+        self.dims.append(dim)
+        sketch = self
+
+        class Model:
+            @property
+            def expression(inner):
+                return dim.expression
+
+            @expression.setter
+            def expression(inner, text):
+                dim.expression = text
+                sketch.compute()
+
+        return types.SimpleNamespace(parameter=Model())
 
     def _spline(self, curve):
         poles = [(p.x*10, p.y*10) for p in curve.points]
@@ -507,6 +553,26 @@ class Sketch(Entry):
         for circle in self.circles:
             if circle.expression:
                 circle.radius = self.design.length(ValueInput('str', circle.expression))/2
+        if self.rect is not None and any(d.expression for d in self.dims):
+            fixed = [c for c in self.corners if c.isFixed]
+            assert fixed == [self.corners[0]], 'exactly the min corner must be fixed, or a dimension change is ambiguous'
+            x0, y0 = self.rect[:2]
+            for dim in self.dims:
+                if not dim.expression:
+                    continue
+                assert dim.a is self.corners[0], 'dimensions must start at the fixed corner'
+                size = self.design.length(ValueInput('str', dim.expression))
+                if size <= 0:
+                    raise RuntimeError(f'rectangle dimension {dim.expression!r} is not positive')
+                if dim.orientation == DimensionOrientations.HorizontalDimensionOrientation:
+                    assert dim.b is self.corners[1]
+                    self.rect[2] = x0 + size
+                else:
+                    assert dim.b is self.corners[3]
+                    self.rect[3] = y0 + size
+            x0, y0, x1, y1 = self.rect
+            for corner, (x, y) in zip(self.corners, ((x0, y0), (x1, y0), (x1, y1), (x0, y1))):
+                corner.geometry = Point3D(x/10, y/10, 0)
 
     def _closed(self):
         ends = []
@@ -523,6 +589,8 @@ class Sketch(Entry):
         elif self.splines:
             ok = len(self.splines) == 2 and len(self.lines) == 3 and self._closed()
             found = [Profile(self, 'section')] if ok else []
+        elif self.rect is not None:
+            found = [Profile(self, 'rect')] if len(self.lines) == 4 else []
         elif len(self.circles) == 2:
             found = [Profile(self, 'disk'), Profile(self, 'blank', 2)]
         elif self.circles:
@@ -603,6 +671,24 @@ class Blank(Feature):
         self.body.zmin, self.body.ztop = 0., self.design.length(self.distance)
 
 
+class RackBlank(Feature):
+    """Rectangular rack blank: x0..x1 across the teeth (land at x1), y0..y1 along the rack."""
+
+    def __init__(self, design, profile, distance):
+        super().__init__(design)
+        self.sketch, self.distance = profile.sketch, distance
+        self.body = Body()
+        self.body.faces = [Face(self.body, 'top', True), Face(self.body, 'bottom', True)]
+        self.body.faces += [Face(self.body, f'side{i}', True) for i in range(4)]
+
+    def compute(self):
+        self.x0, self.y0, self.x1, self.y1 = self.sketch.rect
+        self.body.zmin, self.body.ztop = 0., self.design.length(self.distance)
+
+    def spacing_of(self, component):
+        return next(e for e in component.design.entries if isinstance(e, RectPattern)).spacing
+
+
 class Cut(Feature):
     def __init__(self, design, profile, distance):
         super().__init__(design)
@@ -666,12 +752,34 @@ class Pattern(Feature):
         assert math.isclose(evaluate(self.settings.totalAngle.value, {}).v, math.tau)
 
 
+class RectPattern(Feature):
+    def __init__(self, design, settings):
+        super().__init__(design)
+        self.settings = settings
+        seeds = list(settings.seeds)
+        assert len(seeds) == 1 and isinstance(seeds[0], Cut)
+        assert settings.patternComputeOption in (0, 1, 2)
+        if FAIL_IDENTICAL and settings.patternComputeOption == PatternComputeOptions.IdenticalPatternCompute:
+            raise RuntimeError('3 : identical pattern failed (simulated)')
+        self.cut = seeds[0]
+
+    def compute(self):
+        q = self.design.number(self.settings.quantity)
+        if abs(q - round(q)) > 1e-9 or q < 2:
+            raise RuntimeError(f'pattern quantity {q:g} is not a whole number of at least 2')
+        self.count = int(round(q))
+        self.spacing = self.design.length(self.settings.distance)
+        if self.spacing <= 0:
+            raise RuntimeError('pattern spacing must be positive')
+
+
 class Component:
     def __init__(self, design):
         self.design = design
         self._bodies = []
         self.xYConstructionPlane = Plane(design)
         self.zConstructionAxis = object()
+        self.yConstructionAxis = object()
         add = design.register
         self.constructionPlanes = _Planes(self)
         self.sketches = types.SimpleNamespace(add=lambda plane: add(Sketch(design, plane)))
@@ -680,7 +788,8 @@ class Component:
             removeFeatures=types.SimpleNamespace(add=self._remove),
             extrudeFeatures=types.SimpleNamespace(addSimple=self._extrude),
             offsetFacesFeatures=_Offsets(self), moveFeatures=_Moves(self),
-            circularPatternFeatures=_Patterns(self))
+            circularPatternFeatures=_Patterns(self),
+            rectangularPatternFeatures=_RectPatterns(self))
 
     @property
     def bRepBodies(self):
@@ -698,23 +807,72 @@ class Component:
             assert profile.kind == 'projected'
             return self.design.register(Cut(self.design, profile, distance))
         assert operation == FeatureOperations.NewBodyFeatureOperation
-        kind = Prism if profile.kind == 'projected' else Blank
-        assert profile.kind in ('projected', 'blank'), profile.kind
+        kind = {'projected': Prism, 'blank': Blank, 'rect': RackBlank}.get(profile.kind)
+        assert kind is not None, profile.kind
         feature = self.design.register(kind(self.design, profile, distance))
         self._bodies.append(feature.body)
         return feature
 
     # -- ray queries against the finished pulley outline (mm) ---------------
     def outline(self):
-        blank = next(e for e in self.design.entries if isinstance(e, Blank))
-        pattern = next(e for e in self.design.entries if isinstance(e, Pattern))
+        blank = next(e for e in self.design.entries if isinstance(e, (Blank, RackBlank)))
+        pattern = next(e for e in self.design.entries if isinstance(e, (Pattern, RectPattern)))
         return blank, pattern.cut, pattern.count
+
+    @staticmethod
+    def _ray_segments(o, d, p0, p1):
+        """Ray parameters s > 0 where o + s*d crosses the segments p0 -> p1."""
+        e = p1 - p0
+        den = d[0]*e[:, 1] - d[1]*e[:, 0]
+        with np.errstate(divide='ignore', invalid='ignore'):
+            w = p0 - o
+            s = (w[:, 0]*e[:, 1] - w[:, 1]*e[:, 0])/den
+            u = (w[:, 0]*d[1] - w[:, 1]*d[0])/den
+        ok = (np.abs(den) > 1e-15) & (s > 0) & (u >= -1e-9) & (u <= 1 + 1e-9)  # Include shared vertices.
+        return [float(v) for v in s[ok]]
+
+    def _rack_ray(self, blank, cut, count, o, d, hits, origin):
+        x0, y0, x1, y1 = blank.x0, blank.y0, blank.x1, blank.y1
+        corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+        found = []
+        for s in self._ray_segments(o, d, corners, np.roll(corners, -1, axis=0)):
+            p = o + s*d
+            if abs(p[0] - x1) < 1e-9 and self._in_rack_groove(p, cut, count, blank.spacing_of(self)):
+                continue  # The land is cut away here.
+            found.append(s)
+        spacing = blank.spacing_of(self)
+        for k in range(count):
+            wall = cut.wall + np.array([0., k*spacing])
+            for s in self._ray_segments(o, d, wall[:-1], wall[1:]):
+                p = o + s*d
+                if x0 - 1e-9 <= p[0] <= x1 + 1e-9 and y0 - 1e-9 <= p[1] <= y1 + 1e-9:
+                    found.append(s)
+        for s in sorted(found):
+            p = o + s*d
+            hits.add(Point3D(p[0]/10, p[1]/10, origin.z))
+        return ObjectCollection()
+
+    @staticmethod
+    def _in_rack_groove(p, cut, count, spacing):
+        poly = cut.polygon
+        x0, y0 = poly[:, 0], poly[:, 1]
+        x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
+        for k in range(count):
+            qx, qy = p[0], p[1] - k*spacing
+            straddle = (y0 > qy) != (y1 > qy)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                cross = x0 + (qy - y0)*(x1 - x0)/(y1 - y0)
+            if np.count_nonzero(straddle & (cross > qx)) % 2:
+                return True
+        return False
 
     def findBRepUsingRay(self, origin, direction, kind, tolerance, visible, hits):
         blank, cut, count = self.outline()
         o = np.array([origin.x, origin.y])*10
         d = np.array([direction.x, direction.y])
         d = d/np.linalg.norm(d)
+        if isinstance(blank, RackBlank):
+            return self._rack_ray(blank, cut, count, o, d, hits, origin)
         found = []
         for radius, is_rim in ((blank.radius, True), (blank.bore, False)):
             if radius <= 0:
@@ -851,6 +1009,21 @@ class _Patterns:
         return self.c.design.register(Pattern(self.c.design, settings))
 
 
+class _RectPatterns:
+    def __init__(self, component):
+        self.c = component
+
+    def createInput(self, seeds, axis, quantity, distance, distance_type):
+        assert axis is self.c.yConstructionAxis, 'rack must be patterned along the Y axis'
+        assert distance_type == PatternDistanceType.SpacingPatternDistanceType
+        assert isinstance(quantity, ValueInput) and isinstance(distance, ValueInput)
+        return types.SimpleNamespace(seeds=seeds, quantity=quantity, distance=distance,
+                                     patternComputeOption=PatternComputeOptions.AdjustPatternCompute)
+
+    def add(self, settings):
+        return self.c.design.register(RectPattern(self.c.design, settings))
+
+
 def install():
     """Expose the stand-in as the `adsk` package."""
     adsk = types.ModuleType('adsk')
@@ -859,8 +1032,8 @@ def install():
     for name in ('Point3D', 'Vector3D', 'ObjectCollection', 'ValueInput', 'NurbsCurve3D',
                  'DocumentTypes', 'SurfaceTypes', 'Application'):
         setattr(core, name, globals()[name])
-    for name in ('FeatureOperations', 'DesignTypes', 'PatternComputeOptions',
-                 'FeatureHealthStates', 'BRepEntityTypes', 'Design'):
+    for name in ('FeatureOperations', 'DesignTypes', 'PatternComputeOptions', 'PatternDistanceType',
+                 'DimensionOrientations', 'FeatureHealthStates', 'BRepEntityTypes', 'Design'):
         setattr(fusion, name, globals()[name])
     adsk.core, adsk.fusion = core, fusion
     adsk.doEvents = lambda: None

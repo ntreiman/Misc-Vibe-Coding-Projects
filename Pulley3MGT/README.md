@@ -1,11 +1,11 @@
 # Pulley3MGT
 
-Autodesk Fusion Python script that generates a spline-walled **3 mm GT (3MGT / GT2-3M) timing pulley**
-in a new design, with three live user parameters:
+Autodesk Fusion Python script that generates a spline-walled **3 mm GT (3MGT / GT2-3M) timing pulley
+or rack** in a new design, with three live user parameters:
 
 | Parameter | Units | Default | Meaning | Usable range |
 |---|---|---|---|---|
-| `toothCount` | none | from the dialog | Number of teeth | Whole number, 12 or more (the dialog enforces 12; 8 to at least 200 rebuild in simulation) |
+| `toothCount` | none | from the dialog | Number of teeth | Pulley: whole number, 12 or more (the dialog enforces 12; 8 to at least 200 rebuild in simulation). Rack: 2 or more. |
 | `rootExtraDepth` | mm | 0 | Extra depth at the groove root, blended to zero over ±0.7136 mm | 0 to just under 1.0 |
 | `printClearance` | mm | 0 | Normal offset of the toothed perimeter into the part, per side | 0 to about 0.10. Above that the tooth-tip blend collapses and Offset Faces fails. v1.5.0 had the same limit. |
 
@@ -14,16 +14,17 @@ pulley rebuilds. The groove profile is the symmetrized 3MGT sample set from
 [droftarts' parametric pulley](https://github.com/rbuckland/openscad.parametric-pulley) with the root at
 1.14 mm below the land, per the MISUMI 3GT reference profile.
 
-> **Status (v1.7.1): the current version has not yet been run in Fusion.** It was written and checked
-> against a numerical stand-in (`tools/fake_fusion.py`), not against Fusion. Everything in
-> `VALIDATION.md` marked "simulated" comes from that stand-in. The known-good baseline is
-> `reference/Pulley3MGT_v1.5.0.py`, which has a fixed tooth count. See *First run* below.
+> **Status (v2.0.0): the current version has not yet been run in Fusion.** Neither has v1.7.1, which
+> it extends. Both were written and checked against a numerical stand-in (`tools/fake_fusion.py`), not
+> against Fusion. Everything in `VALIDATION.md` marked "simulated" comes from that stand-in. The
+> known-good baseline is `reference/Pulley3MGT_v1.5.0.py`, which has a fixed tooth count and no rack.
+> See *First run* below.
 
 ## Files
 
 | Path | What it is |
 |---|---|
-| `Pulley3MGT/Pulley3MGT.py` | The script. Deploy this. |
+| `Pulley3MGT/Pulley3MGT.py` | The script, v2.0.0. Deploy this. |
 | `Pulley3MGT/Pulley3MGT.manifest` | Fusion manifest. Its `version` must match `VERSION` in the script. |
 | `README.md` | This document |
 | `VALIDATION.md` | What is verified, what is not, and where a Fusion run will most likely fail first |
@@ -41,17 +42,19 @@ pulley rebuilds. The groove profile is the symmetrized 3MGT sample set from
    `~/Library/Application Support/Autodesk/Autodesk Fusion 360/API/Scripts/`, or any folder you have
    added under Utilities > Scripts and Add-Ins > the green plus.
 2. In Fusion, press Shift+S (Utilities > Scripts and Add-Ins), select **Pulley3MGT** and click Run.
-3. Enter `teeth, face width (mm), bore diameter (mm; 0 for solid)`. The default is `24, 10, 8`.
+3. Enter `teeth, face width (mm), bore diameter (mm; 0 for solid)` for a pulley. The default is
+   `24, 10, 8`. For a rack, enter `rack, teeth, face width (mm), base thickness (mm)`, for example
+   `rack, 20, 10, 4`: the base thickness is the solid material under the groove roots.
 
 The dialog title shows the script version. A progress dialog with a Cancel button follows the build.
 When it finishes, a message box lists the three user parameters.
 
-### First run of v1.7.1
+### First run of v2.0.0
 
-1. Check the deployed `Pulley3MGT.py` has `VERSION = '1.7.1'` near the top. An unrelated, older
+1. Check the deployed `Pulley3MGT.py` has `VERSION = '2.0.0'` near the top. An unrelated, older
    `Pulley3MGT.py` has previously been found in the deployed folder (its traceback mentioned
    `addDistanceDimension`, which no version here uses). If in doubt, copy both files over again.
-2. Run with the default `24, 10, 8`.
+2. Run with the default `24, 10, 8`. If the pulley builds, run again with `rack, 20, 10, 4`.
 3. Read `Pulley3MGT.log` next to the deployed script. Each step's name is written before it starts
    and its duration after it finishes, and a traceback is appended on failure. After a stall or a force
    quit, the last line names the step Fusion was in.
@@ -130,6 +133,28 @@ Other moving parts:
   rebuild is a full recompute, which is what made v1.6.0 feel endless.
 - `PATTERN_COMPUTE = 'identical'`. If `patterns.add` raises, the script retries once with Adjust.
 
+### Rack mode (v2.0.0)
+
+A rack is the same groove cutter on a straight land. The rack runs along Y with the toothed face
+looking toward +X; the pulley axis conventions above otherwise hold.
+
+- The land is the plane X = 0, or X = -printClearance with clearance. The base extends to
+  X = -(1.14 mm + base thickness) and does not move with the parameters.
+- The first groove is centred at Y = 0, so the rack runs from Y = -1.5 mm to
+  Y = `toothCount * 3 mm - 1.5 mm`. There are `toothCount` grooves at the 3 mm pitch and the rack
+  ends on a half land at each end.
+- Steps 1 to 8 of the timeline above are unchanged. The Move (step 9) is skipped: with the mouth chord
+  on the land there is no chord geometry at all, and the offset cutter's mouth corners already sit at
+  X = -printClearance, exactly on the reduced land. The split plane is at `rootExtraDepth - 4 mm`, with
+  no `SAG` term.
+- The blank is a rectangle whose bottom-left corner is fixed, with a horizontal dimension
+  `1.14 mm + base - printClearance` and a vertical dimension `toothCount * 3 mm`.
+- The groove is patterned with a Rectangular Pattern along the Y construction axis, spacing `3 mm`,
+  quantity `toothCount`, compute option Identical with the same Adjust fallback.
+- Because the sampled profile was drawn relative to its mouth chord in the first place, the rack
+  groove is the nominal 3MGT profile exactly: no deviation and no tooth-tip crease. The groove walls
+  meet the land at the sampled end tangent (flat), so the perimeter is one tangent chain.
+
 ## Known differences from v1.5.0
 
 See `CHANGELOG.md` for the full list. The two that affect the geometry:
@@ -187,7 +212,7 @@ Rules for editing the script:
   `sqrt()` accepts only unitless input; the unitless form is valid either way.
 - Every Offset Faces distance must be non-zero for all valid parameter values.
 - Call `step('...')` before each Fusion operation that could be slow. If you add steps, raise the
-  progress dialog maximum (currently 20; a default run uses 19).
+  progress dialog maximum (currently 20; a default pulley run uses 19, a rack 18).
 - Hide the progress dialog before any `ui.messageBox`.
 - Leave `VERIFY = 'as-built'` as the shipped default.
 - Run `tools/run_checks.py` after every change.
@@ -196,5 +221,5 @@ Rules for editing the script:
 To build a release zip that unpacks to `Pulley3MGT/Pulley3MGT.py` and `Pulley3MGT/Pulley3MGT.manifest`:
 
 ```bash
-zip -r Pulley3MGT-1.7.1.zip Pulley3MGT -x 'Pulley3MGT/__pycache__/*' 'Pulley3MGT/*.log'
+zip -r Pulley3MGT-2.0.0.zip Pulley3MGT -x 'Pulley3MGT/__pycache__/*' 'Pulley3MGT/*.log'
 ```
