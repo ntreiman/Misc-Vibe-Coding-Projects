@@ -1,7 +1,7 @@
 # Pulley3MGT
 
-Autodesk Fusion Python script that generates a spline-walled **3 mm GT (3MGT / GT2-3M) timing pulley
-or rack** in a new design, with three live user parameters:
+Autodesk Fusion Python script that adds a spline-walled **3 mm GT (3MGT / GT2-3M) timing pulley
+or rack** to the active design, at its origin, with three live user parameters:
 
 | Parameter | Units | Default | Meaning | Usable range |
 |---|---|---|---|---|
@@ -14,8 +14,8 @@ pulley rebuilds. The groove profile is the symmetrized 3MGT sample set from
 [droftarts' parametric pulley](https://github.com/rbuckland/openscad.parametric-pulley) with the root at
 1.14 mm below the land, per the MISUMI 3GT reference profile.
 
-> **Status (v2.0.0): the current version has not yet been run in Fusion.** Neither has v1.7.1, which
-> it extends. Both were written and checked against a numerical stand-in (`tools/fake_fusion.py`), not
+> **Status (v2.1.0): the current version has not yet been run in Fusion.** Neither have v2.0.0 or
+> v1.7.1, which it extends. Both were written and checked against a numerical stand-in (`tools/fake_fusion.py`), not
 > against Fusion. Everything in `VALIDATION.md` marked "simulated" comes from that stand-in. The
 > known-good baseline is `reference/Pulley3MGT_v1.5.0.py`, which has a fixed tooth count and no rack.
 > See *First run* below.
@@ -24,7 +24,7 @@ pulley rebuilds. The groove profile is the symmetrized 3MGT sample set from
 
 | Path | What it is |
 |---|---|
-| `Pulley3MGT/Pulley3MGT.py` | The script, v2.0.0. Deploy this. |
+| `Pulley3MGT/Pulley3MGT.py` | The script, v2.1.0. Deploy this. |
 | `Pulley3MGT/Pulley3MGT.manifest` | Fusion manifest. Its `version` must match `VERSION` in the script. |
 | `README.md` | This document |
 | `VALIDATION.md` | What is verified, what is not, and where a Fusion run will most likely fail first |
@@ -41,20 +41,29 @@ pulley rebuilds. The groove profile is the symmetrized 3MGT sample set from
    Fusion's scripts folder. On macOS this is
    `~/Library/Application Support/Autodesk/Autodesk Fusion 360/API/Scripts/`, or any folder you have
    added under Utilities > Scripts and Add-Ins > the green plus.
-2. In Fusion, press Shift+S (Utilities > Scripts and Add-Ins), select **Pulley3MGT** and click Run.
+2. Open the design the part should go into (it must capture design history, which is Fusion's
+   default). In Fusion, press Shift+S (Utilities > Scripts and Add-Ins), select **Pulley3MGT** and
+   click Run.
 3. Enter `teeth, face width (mm), bore diameter (mm; 0 for solid)` for a pulley. The default is
    `24, 10, 8`. For a rack, enter `rack, teeth, face width (mm), base thickness (mm)`, for example
    `rack, 20, 10, 4`: the base thickness is the solid material under the groove roots.
 
 The dialog title shows the script version. A progress dialog with a Cancel button follows the build.
-When it finishes, a message box lists the three user parameters.
+When it finishes, a message box names the new body and lists the three user parameters. The part is a
+new body at the design origin; its features are appended to the timeline. Running the script again in
+the same design adds another body and reuses the three user parameters, so both parts then follow the
+same `toothCount`, `rootExtraDepth` and `printClearance`. Body names get a suffix if taken. If Fusion's
+Scripts and Add-Ins panel still shows an older version number, it has cached the manifest: remove and
+re-add the script, or restart Fusion. The dialog title is always the version actually running.
 
-### First run of v2.0.0
+### First run of v2.1.0
 
-1. Check the deployed `Pulley3MGT.py` has `VERSION = '2.0.0'` near the top. An unrelated, older
+1. Check the deployed `Pulley3MGT.py` has `VERSION = '2.1.0'` near the top. An unrelated, older
    `Pulley3MGT.py` has previously been found in the deployed folder (its traceback mentioned
    `addDistanceDimension`, which no version here uses). If in doubt, copy both files over again.
-2. Run with the default `24, 10, 8`. If the pulley builds, run again with `rack, 20, 10, 4`.
+2. In an empty new design, run with the default `24, 10, 8`. If the pulley builds, run again in
+   the same design with `rack, 20, 10, 4`; the rack should appear beside it and the pulley must
+   survive untouched.
 3. Read `Pulley3MGT.log` next to the deployed script. Each step's name is written before it starts
    and its duration after it finishes, and a traceback is appended on failure. After a stall or a force
    quit, the last line names the step Fusion was in.
@@ -125,8 +134,15 @@ Why it is built this way:
 
 Other moving parts:
 
+- **It builds in the active design.** The script never creates a document. It keeps references to
+  the bodies it makes (the split halves, the cutter, the blank) and removes only those; it looks
+  bodies up again by name after features that may invalidate the reference. User parameters are
+  reused if they already exist. A design without design history, or no open design, is refused with
+  a message before anything is changed.
 - `step(message)` writes the log line, advances the progress dialog, and raises `Cancelled` if the
   user pressed Cancel.
+- The verification rays hit every body in the design; hits are filtered to the new body by its
+  `entityToken`, so other parts in the file do not disturb the checks.
 - `VERIFY` selects the self-check run after the build. `'as-built'` (shipped default) only fires rays
   at the model as generated: seed root, a patterned root, a tooth tip, one flank point. `'quick'` adds
   one rebuild with all three parameters changed; `'full'` sweeps them one at a time (7 rebuilds). Every
@@ -221,5 +237,5 @@ Rules for editing the script:
 To build a release zip that unpacks to `Pulley3MGT/Pulley3MGT.py` and `Pulley3MGT/Pulley3MGT.manifest`:
 
 ```bash
-zip -r Pulley3MGT-2.0.0.zip Pulley3MGT -x 'Pulley3MGT/__pycache__/*' 'Pulley3MGT/*.log'
+zip -r Pulley3MGT-2.1.0.zip Pulley3MGT -x 'Pulley3MGT/__pycache__/*' 'Pulley3MGT/*.log'
 ```

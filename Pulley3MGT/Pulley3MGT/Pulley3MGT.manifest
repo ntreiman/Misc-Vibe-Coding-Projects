@@ -1,1 +1,1 @@
-{"autodeskProduct":"Fusion360","type":"script","author":"OpenAI","description":{"":"Generate a spline-based 3MGT timing pulley or rack."},"version":"2.0.0","supportedOS":"windows|mac"}
+{"autodeskProduct":"Fusion360","type":"script","author":"OpenAI","description":{"":"Generate a spline-based 3MGT timing pulley or rack in the active design."},"version":"2.1.0","supportedOS":"windows|mac"}

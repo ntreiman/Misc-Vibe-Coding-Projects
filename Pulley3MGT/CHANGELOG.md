@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.0 (2026-12-01)
+
+- The part is added to the active design instead of a new document. The script refuses to run with
+  no design open or in a design without design history, before changing anything.
+- Only the bodies the script made are removed; the split halves, cutter and blank are tracked by
+  feature result and looked up by name, never by position in the body list.
+- User parameters already in the design are reused and set to the requested values; the final message
+  says which. Body names get a numeric suffix when taken.
+- Verification rays ignore hits on other bodies.
+- Cancel message now says the partial features are at the end of the timeline.
+- Stand-in: active design pre-exists, parameters refuse duplicates, bodies carry entity tokens, ray
+  queries cover every part in the design and return entities aligned with hit points.
+
 ## 2.0.0 (2026-12-01)
 
 - New: rack mode. Enter `rack, teeth, face width, base thickness` in the dialog to get a straight

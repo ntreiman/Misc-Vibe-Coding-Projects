@@ -7,6 +7,8 @@ The groove outline is one fixed shape, referenced to the chord across its
 mouth; tooth count only changes how far it sits from the axis, the blank
 diameter and the pattern quantity. A rack uses the same cutter on a
 straight land, patterned along Y at the 3 mm pitch.
+
+The part is added to the active design, at its origin, as a new body.
 """
 import math
 import os
@@ -57,7 +59,7 @@ PATTERN_COMPUTE = 'identical'
 # Every step is appended here before it starts, so after a stall or a force
 # quit the last line names the step Fusion was working on.
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'Pulley3MGT.log')
-VERSION = '2.0.0'
+VERSION = '2.1.0'
 _progress = None
 _started = [0.0, 0.0]  # Script start, current step start.
 
@@ -180,10 +182,17 @@ def cutter_section(root, extra):
     return sk.profiles.item(0)
 
 
-def section_face(root):
-    """Lowest body and its top face."""
-    lower = min(root.bRepBodies, key=lambda body: body.boundingBox.minPoint.z)
-    return lower, max(lower.faces, key=lambda face: face.pointOnFace.z)
+def top_face(body):
+    return max(body.faces, key=lambda face: face.pointOnFace.z)
+
+
+def unique_name(root, name):
+    """A body name not already used in the component (the design may hold earlier parts)."""
+    candidate, n = name, 1
+    while root.bRepBodies.itemByName(candidate) is not None:
+        n += 1
+        candidate = f'{name} ({n})'
+    return candidate
 
 
 def project_face(root, face, name):
@@ -197,14 +206,15 @@ def project_face(root, face, name):
     return sk
 
 
-def discard_bodies(root):
-    """Remove temporary solids downstream of the associative projections.
+def discard_bodies(root, bodies):
+    """Remove the script's temporary solids downstream of the associative projections.
 
-    This runs before the pulley blank is created, in a new design.
+    Only the bodies this script made are removed; anything else in the
+    design is left alone.
     """
     step('Remove temporary bodies')
-    for _ in range(root.bRepBodies.count):
-        root.features.removeFeatures.add(root.bRepBodies.item(0))
+    for body in bodies:
+        root.features.removeFeatures.add(body)
 
 
 def build_groove(root, rack=False):
@@ -236,23 +246,27 @@ def build_groove(root, rack=False):
     splits = root.features.splitBodyFeatures
     split = splits.add(splits.createInput(tool.bodies.item(0), plane, True))
     split.name = 'Section at requested root relief'
-    if root.bRepBodies.count != 2:
+    halves = [split.bodies.item(i) for i in range(split.bodies.count)]
+    if len(halves) != 2:
         raise RuntimeError('Expected two halves of the groove interpolation tool.')
-    relieved = project_face(root, section_face(root)[1], '3MGT groove with adjustable root')
-    discard_bodies(root)
+    lower = min(halves, key=lambda body: body.boundingBox.minPoint.z)
+    relieved = project_face(root, top_face(lower), '3MGT groove with adjustable root')
+    discard_bodies(root, halves)
 
     step('Extrude groove cutter')
     extrudes = root.features.extrudeFeatures
     cutter = extrudes.addSimple(relieved.profiles.item(0), value.createByString('1 mm'),
                                 af.FeatureOperations.NewBodyFeatureOperation)
     cutter.name = 'Groove cutter'
+    cutter_body = cutter.bodies.item(0)
+    cutter_body.name = unique_name(root, 'Pulley3MGT groove cutter')
     # Two opposite offsets keep both features well-defined at nominal
     # (zero net clearance).
     offsets = root.features.offsetFacesFeatures
     for expression, name in [('-0.01 mm', 'Print offset reference'),
                              (f'0.01 mm + {CLEARANCE}', 'Apply print clearance')]:
         step(f'Offset cutter walls: {name}')
-        body = root.bRepBodies.item(0)
+        body = root.bRepBodies.itemByName(cutter_body.name)
         walls = [face for face in body.faces
                  if face.geometry.surfaceType != ac.SurfaceTypes.PlaneSurfaceType]
         if not walls:
@@ -262,7 +276,7 @@ def build_groove(root, rack=False):
     if not rack:
         step('Move cutter out to the pulley')
         moved = ac.ObjectCollection.create()
-        moved.add(root.bRepBodies.item(0))
+        moved.add(root.bRepBodies.itemByName(cutter_body.name))
         moves = root.features.moveFeatures
         settings = moves.createInput2(moved)
         # The clearance offset pulls the mouth corners in by printClearance;
@@ -270,17 +284,33 @@ def build_groove(root, rack=False):
         settings.defineAsTranslateXYZ(value.createByString(f'{CHORD} + {CLEARANCE}'),
                                       value.createByReal(0), value.createByReal(0), True)
         moves.add(settings).name = 'Move groove to pulley'
-    groove = project_face(root, section_face(root)[1], '3MGT groove cutter outline')
-    discard_bodies(root)
+    body = root.bRepBodies.itemByName(cutter_body.name)
+    groove = project_face(root, top_face(body), '3MGT groove cutter outline')
+    discard_bodies(root, [body])
     return groove
 
 
-def check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack=False, base=0.):
-    """Measure actual surface hits. Always restore the requested parameter values.
+def parameter(design, name, expression, units, comment):
+    """Add a user parameter, or reuse one of that name already in the design.
+
+    Returns (parameter, reused). A reused parameter is set to the requested
+    value, so an earlier part driven by it rebuilds with the new value.
+    """
+    import adsk.core as ac
+    existing = design.userParameters.itemByName(name)
+    if existing is not None:
+        existing.expression = expression
+        return existing, True
+    return design.userParameters.add(name, ac.ValueInput.createByString(expression), units, comment), False
+
+
+def check_dimensions(design, root, body, count, depth, clearance, teeth, width, bore, rack=False, base=0.):
+    """Measure actual surface hits on `body`. Always restore the requested parameter values.
 
     For a pulley the probes are radial; for a rack they run along -X from
     above the land. Either way `far - travelled` is the coordinate of the
-    hit (radius, or X), compared with where the surface should be.
+    hit (radius, or X), compared with where the surface should be. Hits on
+    other bodies in the design are ignored.
     """
     import adsk.core as ac
     import adsk.fusion as af
@@ -298,12 +328,16 @@ def check_dimensions(design, root, count, depth, clearance, teeth, width, bore, 
         direction = ac.Vector3D.create(dx, dy, 0)
         lengths = []
         # A ray can hit an edge exactly at the root center.
-        # Query both faces and edges, taking the nearest hit.
+        # Query both faces and edges, taking the nearest hit on this body.
         for kind in (af.BRepEntityTypes.BRepFaceEntityType, af.BRepEntityTypes.BRepEdgeEntityType):
             hits = ac.ObjectCollection.create()
-            root.findBRepUsingRay(origin, direction, kind, 1e-6, False, hits)
-            lengths.extend(origin.distanceTo(hit)*10 for hit in hits)
+            entities = root.findBRepUsingRay(origin, direction, kind, 1e-6, False, hits)
+            for entity, hit in zip(entities, hits):
+                if entity.body.entityToken == token:
+                    lengths.append(origin.distanceTo(hit)*10)
         return min(lengths) if lengths else None
+
+    token = body.entityToken
 
     state = (teeth, 0, 0)  # As built; no rebuild needed to measure it.
     try:
@@ -383,7 +417,6 @@ def run(context):
     global _progress
     app = adsk.core.Application.get()
     ui = app.userInterface
-    doc = None
     try:
         values, cancel = ui.inputBox(
             'Pulley: teeth, face width (mm), bore diameter (mm; 0 for solid)\n'
@@ -429,23 +462,28 @@ def run(context):
                           f'{bore:g} mm bore, {base:g} mm base, {time.ctime()}\n')
         except OSError:
             pass
-        step('Create design and parameters')
-        doc = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
-        design = adsk.fusion.Design.cast(app.activeProduct)
+        step('Add parameters to the active design')
         af = adsk.fusion
-        design.designType = af.DesignTypes.ParametricDesignType
+        design = af.Design.cast(app.activeProduct)
+        if design is None:
+            raise ValueError('Open a design in the Design workspace first. The part is added to the active design.')
+        if design.designType != af.DesignTypes.ParametricDesignType:
+            raise ValueError('This design does not capture design history. Right-click the top of the browser, '
+                             'choose "Capture Design History", then run the script again.')
         root = design.rootComponent
         value = adsk.core.ValueInput
-        count = design.userParameters.add(
-            TEETH, value.createByString(str(teeth)), '',
+        count, reused_count = parameter(
+            design, TEETH, str(teeth), '',
             'Number of teeth. Whole number; a pulley needs 12 or more and the bore must still fit inside the groove roots; a rack needs 2 or more.')
-        depth = design.userParameters.add(PARAM, value.createByString('0 mm'), 'mm',
-                                          'Additional radial groove depth. Use 0 mm to below 1 mm, allowing room for the bore.')
-        clearance = design.userParameters.add(
-            CLEARANCE, value.createByString('0 mm'), 'mm',
+        depth, reused_depth = parameter(
+            design, PARAM, '0 mm', 'mm',
+            'Additional radial groove depth. Use 0 mm to below 1 mm, allowing room for the bore.')
+        clearance, reused_clearance = parameter(
+            design, CLEARANCE, '0 mm', 'mm',
             'Inward normal offset per side of the toothed perimeter. Try 0.05 mm; keep it below about 0.1 mm or the tooth tip blend collapses.')
-        for parameter in (count, depth, clearance):
-            parameter.isFavorite = True
+        reused = [name for name, flag in ((TEETH, reused_count), (PARAM, reused_depth), (CLEARANCE, reused_clearance)) if flag]
+        for knob in (count, depth, clearance):
+            knob.isFavorite = True
         _progress = ui.createProgressDialog()
         _progress.cancelButtonText = 'Cancel'
         _progress.isCancelButtonShown = True
@@ -480,7 +518,7 @@ def run(context):
             length.parameter.expression = f'{TEETH} * {PITCH:g} mm'
             if blank.profiles.count != 1:
                 raise RuntimeError('Expected one rectangular rack profile.')
-            extrudes.addSimple(blank.profiles.item(0), height, op.NewBodyFeatureOperation)
+            made = extrudes.addSimple(blank.profiles.item(0), height, op.NewBodyFeatureOperation)
         else:
             step('Sketch and extrude pulley blank')
             blank = root.sketches.add(root.xYConstructionPlane)
@@ -493,7 +531,9 @@ def run(context):
             if bore:
                 circles.addByCenterRadius(blank.originPoint, bore/20)
             annulus = next(p for p in blank.profiles if p.profileLoops.count == (2 if bore else 1))
-            extrudes.addSimple(annulus, height, op.NewBodyFeatureOperation)
+            made = extrudes.addSimple(annulus, height, op.NewBodyFeatureOperation)
+        body = made.bodies.item(0)
+        body.name = unique_name(root, f'3MGT {kind} x {width:g} mm')
         if groove.profiles.count != 1:
             raise RuntimeError('Expected one closed groove cutter.')
         step('Cut first groove')
@@ -530,11 +570,10 @@ def run(context):
                 pattern_grooves(compute.AdjustPatternCompute)
         else:
             pattern_grooves(compute.AdjustPatternCompute)
-        body = root.bRepBodies.item(0)
-        body.name = f'3MGT {kind} x {width:g} mm'
+        body = root.bRepBodies.itemByName(body.name)
         # Project the planar end face with associativity for a live DXF sketch.
         step('Project DXF outline')
-        top = max(body.faces, key=lambda face: face.pointOnFace.z)
+        top = top_face(body)
         outline = root.sketches.add(root.xYConstructionPlane)
         outline.name = f'3MGT {kind} - DXF outline'
         outline.project2([top], True)
@@ -544,7 +583,7 @@ def run(context):
         if any(parameter is None for parameter in knobs):
             raise RuntimeError('A required user parameter is missing from the pulley design.')
         try:
-            report = check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack, base)
+            report = check_dimensions(design, root, body, count, depth, clearance, teeth, width, bore, rack, base)
         except Cancelled:
             raise
         except Exception:
@@ -556,11 +595,15 @@ def run(context):
             ui.messageBox(f'{kind.capitalize()} retained for inspection. Dimension checks are incomplete or failed.\n\n'
                           + report, f'3MGT {kind} v{VERSION} - verification')
             return
+        note = ''
+        if reused:
+            note = ('\n\nThe parameter(s) ' + ', '.join(reused) + ' already existed in this design and were '
+                    'reused, so they now drive this part and whatever used them before.')
         ui.messageBox(
-            f'{kind.capitalize()} created in the design tab "{doc.name}".\n\n'
-            + '\n'.join(f'{parameter.name} = {parameter.expression}' for parameter in knobs)
-            + '\n\nIn this tab, open Solid > Modify > Change Parameters. '
-              'All three settings are under User Parameters and marked as favorites.',
+            f'{kind.capitalize()} added to the active design as body "{body.name}".\n\n'
+            + '\n'.join(f'{knob.name} = {knob.expression}' for knob in knobs)
+            + '\n\nOpen Solid > Modify > Change Parameters. '
+              'All three settings are under User Parameters and marked as favorites.' + note,
             f'3MGT {kind} v{VERSION}')
 
     except ValueError as err:
@@ -568,7 +611,7 @@ def run(context):
     except Cancelled:
         _progress.hide()
         _progress = None
-        ui.messageBox('Cancelled. The partly built pulley is in the new design tab; close it without saving.')
+        ui.messageBox('Cancelled. The partly built features are at the end of the timeline; undo or delete them.')
     except Exception:
         detail = traceback.format_exc()
         try:

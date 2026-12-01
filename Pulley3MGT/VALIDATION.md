@@ -1,6 +1,6 @@
-# Validation: Pulley3MGT v2.0.0
+# Validation: Pulley3MGT v2.1.0
 
-v2.0.0 has not been run in Fusion, and neither had v1.7.1 before it. Everything below marked **simulated** comes from
+v2.1.0 has not been run in Fusion, and neither had v2.0.0 or v1.7.1 before it. Everything below marked **simulated** comes from
 `tools/fake_fusion.py`, a numerical stand-in, not from Fusion. The purpose of this document is to say
 exactly which claims rest on which evidence, and where a real run will most likely fail first.
 
@@ -25,14 +25,16 @@ calls newer than the stubs, which were checked against Autodesk's reference inst
   <https://help.autodesk.com/cloudhelp/ENU/Fusion-360-API/files/CircularPatternFeatureInput_patternComputeOption.htm>
   <https://www.autodesk.com/products/fusion-360/blog/autodesk-fusion-mirror-and-pattern-compute-options/>
 
-Last run (2026-12-01, v2.0.0): 33 pyright errors, all 33 known stub artifacts, 0 to review. The rack
+Last run (2026-12-01, v2.1.0): 29 pyright errors, all 29 known stub artifacts, 0 to review. The
+active-design additions (`SplitBodyFeature.bodies`, `ExtrudeFeature.bodies`, `BRepBodies.itemByName`,
+`Base.entityToken`, the entity collection returned by `findBRepUsingRay`) all exist in the stubs. The rack
 additions (`SketchLines.addTwoPointRectangle`, `SketchDimensions.addDistanceDimension`,
 `SketchPoint.isFixed`, `DimensionOrientations`, `RectangularPatternFeatures.createInput`,
 `PatternDistanceType`) all exist in the 2022 stubs with the call shapes used.
 
 ### Script logic and expressions (`tools/run_checks.py`, simulated)
 
-Last run (2026-12-01, v2.0.0): `ALL CHECKS PASSED`.
+Last run (2026-12-01, v2.1.0): `ALL CHECKS PASSED`.
 
 - The v1.7.0 reference script is rejected by the stand-in's unit tracking (negative test for the
   `sqrt()` units bug).
@@ -55,6 +57,10 @@ Last run (2026-12-01, v2.0.0): `ALL CHECKS PASSED`.
   user parameters restored to their requested values and no dialog left showing.
 - 60 random parts (47 pulleys of 12 to 150 teeth, 13 racks of 2 to 100 teeth, random width, bore or
   base, and `VERIFY` level) all built and passed the script's own ray checks.
+- Active design (simulated): a pre-existing body survives a run; a second run in the same design
+  (rack after pulley, then another pulley) reuses the three parameters, says so, and gives the new
+  body a unique name; a direct-modeling design and no open design are refused with no features
+  created; the current script opens no document.
 - Rack (simulated): for 5 tooth counts (2 to 100) × 5 relief/clearance combinations edited live on one
   design, the land plane, rack length, first-groove position, mouth corners and root depth hit their
   targets to 1e-15 mm, and the groove wall matches the nominal sampled profile to 1e-15 mm. The same
@@ -84,6 +90,14 @@ most likely first:
 | `Cut first groove` | The cutter's mouth corners lie on the blank's cylinder to within numerical noise. v1.5.0 had the same coincidence, bit-exact and tangent; here it is a crossing at a few degrees, after an offset round trip. | If the boolean fails or leaves sliver faces, this is the cause. No clean fix is known (see dead ends in `CHANGELOG.md`). |
 | `Pattern groove around the pulley` | Identical compute option. | Raises: the script already retries with Adjust. Wrong result or a stall: set `PATTERN_COMPUTE = 'adjust'`. |
 | `Verify: ...` | Ray probes, mostly inherited. The `flank` probe is new. | A reported mismatch is a real finding. Compare the measured value with the expectation in `check_dimensions`. |
+
+Building in the active design adds these risks, not tied to one log line:
+
+| Concern | What is untested | If it fails |
+|---|---|---|
+| Body references after Offset Faces and Move | The script re-fetches the cutter by name with `bRepBodies.itemByName` after each feature, since a `BRepBody` proxy can go stale. A body with the same name already in the design is avoided by `unique_name`. | `itemByName` returning None means the feature renamed or consumed the body; read the traceback. |
+| Reused user parameters | Setting the `expression` of an existing `toothCount` rebuilds whatever already used it. | Intended, and reported in the final message. |
+| Verification in a crowded design | Rays hit every body; the script keeps only hits whose `entity.body.entityToken` matches the new body, assuming `findBRepUsingRay`'s returned entities are index-aligned with its hit points. | A "no hit" row in the report when the part looks right suggests the alignment assumption is wrong; compare with a run in an empty design. |
 
 Rack mode adds these, in timeline order:
 

@@ -10,6 +10,7 @@ script's own logic, expressions and dimension checks can be executed:
   * Move translates a body; projections snapshot geometry in timeline order;
   * ray queries are answered from the resulting 2D pulley outline.
 """
+import itertools
 import math
 import re
 import sys
@@ -150,6 +151,29 @@ class Vector3D(Point3D):
         return Vector3D(x, y, z)
 
 
+class _Bodies:
+    """BRepBodies: a collection with itemByName."""
+
+    def __init__(self):
+        self._items = []
+
+    def add(self, item):
+        self._items.append(item)
+
+    @property
+    def count(self):
+        return len(self._items)
+
+    def item(self, i):
+        return self._items[i]
+
+    def itemByName(self, name):
+        return next((b for b in self._items if b.name == name), None)
+
+    def __iter__(self):
+        return iter(self._items)
+
+
 class ObjectCollection:
     def __init__(self):
         self._items = []
@@ -258,7 +282,8 @@ class Application:
 
     def __init__(self):
         self.userInterface = UserInterface()
-        self.activeProduct = None
+        self.activeProduct = Design()  # The design the user already has open.
+        self.new_documents = 0
         self.documents = types.SimpleNamespace(add=self._new_document)
         self.activeViewport = types.SimpleNamespace(fit=lambda: True)
 
@@ -269,6 +294,8 @@ class Application:
         return Application._app
 
     def _new_document(self, kind):
+        """Older scripts open a new design; the current one must not (run_checks counts these)."""
+        self.new_documents += 1
         self.activeProduct = Design()
         return types.SimpleNamespace(name='Untitled')
 
@@ -314,6 +341,8 @@ class UserParameters:
 
     def add(self, name, value, units, comment):
         assert value.kind == 'str'
+        if self.itemByName(name) is not None:
+            raise RuntimeError(f'2 : InternalValidationError : a parameter named {name} already exists')
         parameter = Parameter(name, value.value, units, comment)
         self._items.append(parameter)
         self._design.env()  # Validates the expression and its units.
@@ -336,7 +365,7 @@ class Entry:
 
 class Design:
     def __init__(self):
-        self.designType = None
+        self.designType = DesignTypes.ParametricDesignType
         self.entries = []
         self.userParameters = UserParameters(self)
         self.rootComponent = Component(self)
@@ -415,11 +444,15 @@ class Face:
         return Point3D(0, 0, z/10)
 
 
+_tokens = itertools.count(1)
+
+
 class Body:
     name = ''
     zmin = ztop = 0.
 
     def __init__(self):
+        self.entityToken = f'body-{next(_tokens)}'
         self.faces = [Face(self, 'top', True), Face(self, 'bottom', True)]
         self.faces += [Face(self, f'wall{i}', False) for i in range(2)]
         self.faces += [Face(self, f'side{i}', True) for i in range(3)]
@@ -633,6 +666,9 @@ class Split(Feature):
         super().__init__(design)
         self.loft, self.plane = loft, plane
         self.lower, self.upper = SectionBody(), SectionBody()
+        self.bodies = ObjectCollection()
+        self.bodies.add(self.upper)
+        self.bodies.add(self.lower)
 
     def compute(self):
         z0, z1 = self.loft.z
@@ -650,6 +686,8 @@ class Prism(Feature):
         super().__init__(design)
         self.profile, self.distance = profile, distance
         self.body = SectionBody()
+        self.bodies = ObjectCollection()
+        self.bodies.add(self.body)
 
     def compute(self):
         self.body.curve, self.body.offset, self.body.shift = self.profile.sketch.snapshot
@@ -663,6 +701,8 @@ class Blank(Feature):
         self.body = Body()
         self.body.faces = [Face(self.body, 'top', True), Face(self.body, 'bottom', True),
                            Face(self.body, 'rim', False)]
+        self.bodies = ObjectCollection()
+        self.bodies.add(self.body)
 
     def compute(self):
         radii = sorted(c.radius for c in self.sketch.circles)
@@ -680,6 +720,8 @@ class RackBlank(Feature):
         self.body = Body()
         self.body.faces = [Face(self.body, 'top', True), Face(self.body, 'bottom', True)]
         self.body.faces += [Face(self.body, f'side{i}', True) for i in range(4)]
+        self.bodies = ObjectCollection()
+        self.bodies.add(self.body)
 
     def compute(self):
         self.x0, self.y0, self.x1, self.y1 = self.sketch.rect
@@ -793,7 +835,7 @@ class Component:
 
     @property
     def bRepBodies(self):
-        collection = ObjectCollection()
+        collection = _Bodies()
         for body in self._bodies:
             collection.add(body)
         return collection
@@ -814,10 +856,19 @@ class Component:
         return feature
 
     # -- ray queries against the finished pulley outline (mm) ---------------
+    def parts(self):
+        """(blank, cut, count) for each finished part, in timeline order."""
+        found, blank = [], None
+        for e in self.design.entries:
+            if isinstance(e, (Blank, RackBlank)):
+                blank = e
+            elif isinstance(e, (Pattern, RectPattern)) and blank is not None:
+                found.append((blank, e.cut, e.count))
+                blank = None
+        return found
+
     def outline(self):
-        blank = next(e for e in self.design.entries if isinstance(e, (Blank, RackBlank)))
-        pattern = next(e for e in self.design.entries if isinstance(e, (Pattern, RectPattern)))
-        return blank, pattern.cut, pattern.count
+        return self.parts()[0]
 
     @staticmethod
     def _ray_segments(o, d, p0, p1):
@@ -831,26 +882,23 @@ class Component:
         ok = (np.abs(den) > 1e-15) & (s > 0) & (u >= -1e-9) & (u <= 1 + 1e-9)  # Include shared vertices.
         return [float(v) for v in s[ok]]
 
-    def _rack_ray(self, blank, cut, count, o, d, hits, origin):
+    def _rack_ray(self, blank, cut, count, o, d):
         x0, y0, x1, y1 = blank.x0, blank.y0, blank.x1, blank.y1
         corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
         found = []
+        spacing = blank.spacing_of(self)
         for s in self._ray_segments(o, d, corners, np.roll(corners, -1, axis=0)):
             p = o + s*d
-            if abs(p[0] - x1) < 1e-9 and self._in_rack_groove(p, cut, count, blank.spacing_of(self)):
+            if abs(p[0] - x1) < 1e-9 and self._in_rack_groove(p, cut, count, spacing):
                 continue  # The land is cut away here.
             found.append(s)
-        spacing = blank.spacing_of(self)
         for k in range(count):
             wall = cut.wall + np.array([0., k*spacing])
             for s in self._ray_segments(o, d, wall[:-1], wall[1:]):
                 p = o + s*d
                 if x0 - 1e-9 <= p[0] <= x1 + 1e-9 and y0 - 1e-9 <= p[1] <= y1 + 1e-9:
                     found.append(s)
-        for s in sorted(found):
-            p = o + s*d
-            hits.add(Point3D(p[0]/10, p[1]/10, origin.z))
-        return ObjectCollection()
+        return found
 
     @staticmethod
     def _in_rack_groove(p, cut, count, spacing):
@@ -867,12 +915,24 @@ class Component:
         return False
 
     def findBRepUsingRay(self, origin, direction, kind, tolerance, visible, hits):
-        blank, cut, count = self.outline()
+        """Hits on every part in the design; returns entities aligned with `hits`."""
         o = np.array([origin.x, origin.y])*10
         d = np.array([direction.x, direction.y])
         d = d/np.linalg.norm(d)
-        if isinstance(blank, RackBlank):
-            return self._rack_ray(blank, cut, count, o, d, hits, origin)
+        found = []  # (s, body)
+        for blank, cut, count in self.parts():
+            if isinstance(blank, RackBlank):
+                found += [(s, blank.body) for s in self._rack_ray(blank, cut, count, o, d)]
+            else:
+                found += [(s, blank.body) for s in self._pulley_ray(blank, cut, count, o, d)]
+        entities = ObjectCollection()
+        for s, body in sorted(found, key=lambda pair: pair[0]):
+            p = o + s*d
+            hits.add(Point3D(p[0]/10, p[1]/10, origin.z))
+            entities.add(types.SimpleNamespace(body=body))
+        return entities
+
+    def _pulley_ray(self, blank, cut, count, o, d):
         found = []
         for radius, is_rim in ((blank.radius, True), (blank.bore, False)):
             if radius <= 0:
@@ -899,10 +959,7 @@ class Component:
             for s_hit in s[ok]:
                 if np.linalg.norm(o + s_hit*d) <= blank.radius + 1e-9:
                     found.append(float(s_hit))
-        for s in sorted(found):
-            p = o + s*d
-            hits.add(Point3D(p[0]/10, p[1]/10, origin.z))
-        return ObjectCollection()
+        return found
 
     @staticmethod
     def _in_groove(p, cut, count):

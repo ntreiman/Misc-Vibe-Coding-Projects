@@ -61,7 +61,8 @@ def boxes(app):
 
 def created(app):
     first = boxes(app).splitlines()[0]
-    return 'Pulley created' in first or 'Rack created' in first
+    return ('Pulley added to the active design' in first or 'Rack added to the active design' in first) \
+        and app.new_documents == 0
 
 
 def measure_rack(app, module, teeth, extra, clearance):
@@ -198,11 +199,11 @@ def main():
         expect(created(app), f'VERIFY={verify}: {boxes(app)[:300]}')
 
     print('\n3. dialog input handling')
-    for reply, want in (('12, 6, 5', 'Pulley created'), ('20, 9, 0', 'Pulley created'),
-                        ('120, 10, 25', 'Pulley created'), ('11, 10, 8', '12 teeth and up'),
+    for reply, want in (('12, 6, 5', 'Pulley added'), ('20, 9, 0', 'Pulley added'),
+                        ('120, 10, 25', 'Pulley added'), ('11, 10, 8', '12 teeth and up'),
                         ('24, 0, 8', 'positive finite width'), ('24, 10, 21', 'bore must fit'),
-                        ('24 10 8', 'three values'), ('rack, 10, 10, 4', 'Rack created'),
-                        ('RACK, 2, 6, 1.5', 'Rack created'), ('rack, 1, 10, 4', 'at least 2 teeth'),
+                        ('24 10 8', 'three values'), ('rack, 10, 10, 4', 'Rack added'),
+                        ('RACK, 2, 6, 1.5', 'Rack added'), ('rack, 1, 10, 4', 'at least 2 teeth'),
                         ('rack, 10, 10, 0', 'positive base thickness'), ('rack, 10, 10', 'three values')):
         app, _ = run(script, reply=reply, verify='full')
         text = boxes(app)
@@ -314,6 +315,46 @@ def main():
     text = boxes(app)
     expect(text.startswith('[] Cancelled.'), f'rack cancel: {text[:200]}')
     print('   rack cancel at step 8: ok')
+
+    print('\n10. building in the active design')
+    app, module = load(script)
+    design = app.activeProduct
+    keep = ff.Body()
+    keep.name = 'Keep me'
+    design.rootComponent._bodies.append(keep)
+    module.run(None)
+    names = [b.name for b in design.rootComponent.bRepBodies]
+    print('   bodies after a pulley:', names)
+    expect(created(app) and names == ['Keep me', '3MGT pulley x 10 mm'], f'existing body not preserved: {names}')
+    app.userInterface.reply = 'rack, 8, 6, 3'
+    app.userInterface.boxes.clear()
+    module.run(None)
+    text = boxes(app)
+    names = [b.name for b in design.rootComponent.bRepBodies]
+    print('   bodies after a rack in the same design:', names)
+    print('   ' + text.strip().splitlines()[0][:70])
+    expect(created(app) and 'reused' in text and names == ['Keep me', '3MGT pulley x 10 mm', '3MGT rack x 6 mm'],
+           f'second part in the same design: {text[:300]} {names}')
+    expect([p.name for p in design.userParameters._items] == ['toothCount', 'rootExtraDepth', 'printClearance'],
+           'parameters duplicated on the second run')
+    app.userInterface.reply = '24, 10, 8'
+    app.userInterface.boxes.clear()
+    module.run(None)
+    names = [b.name for b in design.rootComponent.bRepBodies]
+    print('   bodies after a second pulley:', names)
+    expect(created(app) and names[-1] == '3MGT pulley x 10 mm (2)', f'duplicate body name not made unique: {names}')
+    app, module = load(script)
+    app.activeProduct.designType = ff.DesignTypes.DirectDesignType
+    module.run(None)
+    text = boxes(app)
+    print('   direct-modeling design ->', text.strip().splitlines()[0][:70])
+    expect('Capture Design History' in text and not app.activeProduct.entries, f'direct design: {text[:200]}')
+    app, module = load(script)
+    app.activeProduct = None
+    module.run(None)
+    text = boxes(app)
+    print('   no active design ->', text.strip().splitlines()[0][:70])
+    expect('Open a design' in text, f'no design: {text[:200]}')
 
     print('\n' + ('ALL CHECKS PASSED' if not failures else f'{len(failures)} CHECK(S) FAILED'))
     return 1 if failures else 0

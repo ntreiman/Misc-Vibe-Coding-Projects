@@ -36,12 +36,14 @@ P = 'adsk.fusion.UserParameter'
 SIGNATURES = [
     ('def section_plane(root, expression, name):', f'def section_plane(root: {C}, expression: str, name: str):'),
     ('def cutter_section(root, extra):', f'def cutter_section(root: {C}, extra: float):'),
-    ('def section_face(root):', f'def section_face(root: {C}):'),
     ('def project_face(root, face, name):', f'def project_face(root: {C}, face: adsk.fusion.BRepFace, name: str):'),
-    ('def discard_bodies(root):', f'def discard_bodies(root: {C}):'),
+    ('def discard_bodies(root, bodies):', f'def discard_bodies(root: {C}, bodies: list[adsk.fusion.BRepBody]):'),
+    ('def top_face(body):', 'def top_face(body: adsk.fusion.BRepBody):'),
+    ('def unique_name(root, name):', f'def unique_name(root: {C}, name: str):'),
+    ('def parameter(design, name, expression, units, comment):', 'def parameter(design: adsk.fusion.Design, name: str, expression: str, units: str, comment: str):'),
     ('def build_groove(root, rack=False):', f'def build_groove(root: {C}, rack: bool = False):'),
-    ('def check_dimensions(design, root, count, depth, clearance, teeth, width, bore, rack=False, base=0.):',
-     f'def check_dimensions(design: adsk.fusion.Design, root: {C}, count: {P}, depth: {P}, '
+    ('def check_dimensions(design, root, body, count, depth, clearance, teeth, width, bore, rack=False, base=0.):',
+     f'def check_dimensions(design: adsk.fusion.Design, root: {C}, body: adsk.fusion.BRepBody, count: {P}, depth: {P}, '
      f'clearance: {P}, teeth: int, width: float, bore: float, rack: bool = False, base: float = 0.):'),
     ('import traceback\n', 'import traceback\nimport adsk\nimport adsk.core\nimport adsk.fusion\n'),
 ]
@@ -52,7 +54,7 @@ EXPECTED = (
     'No overloads for "max"', 'Argument missing for parameter', 'Arguments missing for parameters',
     '"int" is not assignable to', 'cannot be assigned to parameter "object" of type "tuple[int, int, int]"',
     'cannot be assigned to parameter "iterable"', 'Argument of type "int" cannot be assigned to parameter',
-    'Cannot assign to attribute "designType"',
+    'Cannot assign to attribute "designType"', 'cannot be assigned to parameter "iter',
 )
 
 
