@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+tools/.stubs/
+Pulley3MGT/Pulley3MGT.log
